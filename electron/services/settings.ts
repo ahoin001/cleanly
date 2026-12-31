@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { AiProvider, Background, Settings, Theme } from '../../shared/types';
+import type { AiProvider, Background, Schedule, Settings, Theme } from '../../shared/types';
 
 type StoredSettings = Omit<Settings, 'hasClaudeKey' | 'hasOpenAiKey'>;
 type StoredKeys = Partial<Record<AiProvider, string>>;
@@ -13,7 +13,16 @@ const DEFAULTS: StoredSettings = {
   largeFileMinMb: 500,
   confirmBeforeClean: true,
   exclusions: [],
+  dupeMinMb: 1,
+  dupeFolders: [],
+  dupeAllDrives: false,
+  dupePrefer: '',
+  schedule: 'off',
+  autoCleanSafe: false,
+  lowSpaceGb: 0,
 };
+
+const SCHEDULES: readonly Schedule[] = ['off', 'daily', 'weekly'];
 
 const PROVIDERS: readonly AiProvider[] = ['claude', 'chatgpt'];
 const BACKGROUNDS: readonly Background[] = ['mist', 'grid', 'dots', 'grain'];
@@ -97,6 +106,29 @@ function validatePatch(patch: unknown): Partial<StoredSettings> {
         break;
       case 'exclusions':
         out.exclusions = pathList(value);
+        break;
+      case 'dupeFolders':
+        out.dupeFolders = pathList(value).slice(0, 20);
+        break;
+      case 'dupeMinMb':
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 1 || value > 100_000) throw new Error('Smallest duplicate size must be between 1 MB and 100 GB.');
+        out.dupeMinMb = Math.round(value);
+        break;
+      case 'dupePrefer':
+        out.dupePrefer = value === '' ? '' : (pathList([value])[0] ?? '');
+        break;
+      case 'dupeAllDrives':
+      case 'autoCleanSafe':
+        if (typeof value !== 'boolean') throw new Error('That switch must be on or off.');
+        out[key] = value;
+        break;
+      case 'schedule':
+        if (!SCHEDULES.includes(value as Schedule)) throw new Error('Unknown schedule.');
+        out.schedule = value as Schedule;
+        break;
+      case 'lowSpaceGb':
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 10_000) throw new Error('Low space warning must be between 0 and 10,000 GB.');
+        out.lowSpaceGb = Math.round(value);
         break;
       default:
         // hasClaudeKey / hasOpenAiKey and anything else are not writable here.

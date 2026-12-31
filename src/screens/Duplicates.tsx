@@ -3,7 +3,7 @@ import type { DuplicateGroup, IconName } from '../../shared/types';
 import { api } from '../api';
 import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
-import { Empty, Progress, ScreenHead } from '../components/ui';
+import { Empty, Progress, ScreenHead, Segmented } from '../components/ui';
 import { formatBytes, formatDate, shortPath, splitBytes, sum } from '../lib/format';
 import { useFileIcons } from '../lib/useFileIcons';
 import { driveOf, useStore } from '../state';
@@ -47,7 +47,7 @@ function scan(): Promise<DuplicateGroup[]> {
 }
 
 export default function Duplicates() {
-  const { progress, system, disks, settings, toast, refreshDisk } = useStore();
+  const { progress, system, disks, settings, toast, refreshDisk, updateSettings } = useStore();
   const [groups, setGroups] = useState<DuplicateGroup[] | null>(cache);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -89,7 +89,32 @@ export default function Duplicates() {
     void load();
   }, [load]);
 
-  const keeperOf = useCallback((g: DuplicateGroup) => keep[g.hash] ?? newestPath(g), [keep]);
+  const prefer = settings?.dupePrefer ?? '';
+  const keeperOf = useCallback(
+    (g: DuplicateGroup) => {
+      if (keep[g.hash]) return keep[g.hash];
+      // a copy inside the preferred folder wins over the newest one
+      const p = prefer.toLowerCase().replace(/[\\/]+$/, '');
+      const inPreferred = p ? g.files.find((f) => f.path.toLowerCase().startsWith(p + '\\') || f.path.toLowerCase().startsWith(p + '/')) : undefined;
+      return inPreferred?.path ?? newestPath(g);
+    },
+    [keep, prefer],
+  );
+
+  // options that change what is compared need a fresh comparison
+  const change = async (patch: Parameters<typeof updateSettings>[0], rescan = true) => {
+    try {
+      await updateSettings(patch);
+      if (rescan) void load(true);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not save that', 'err');
+    }
+  };
+  const pickInto = (apply: (p: string) => void) =>
+    void api.pickFolder().then(
+      (p) => p && apply(p),
+      () => toast('Could not open the folder picker', 'err'),
+    );
 
   const toTrash = useMemo(
     () => (groups ?? []).filter((g) => !skip.has(g.hash)).flatMap((g) => g.files.filter((f) => f.path !== keeperOf(g)).map((f) => ({ path: f.path, size: g.size }))),
@@ -145,7 +170,7 @@ export default function Duplicates() {
 
   return (
     <div className="screen">
-      <ScreenHead title="Duplicates" sub="Identical files, matched by content, not by name. We keep the newest copy and move the rest to the Trash.">
+      <ScreenHead title="Duplicates" sub="Identical files, matched by content, not by name. We keep the newest copy, or the one in a folder you prefer, and move the rest to the Trash.">
         {groups && groups.length > 0 && (
           <div className="fx-stat">
             <span>Wasted</span>
@@ -160,6 +185,60 @@ export default function Duplicates() {
           {loading ? 'Comparing' : 'Rescan'}
         </button>
       </ScreenHead>
+
+      {settings && (
+        <div className="fx-filters rise" style={{ animationDelay: '0.03s' }}>
+          <Segmented<string>
+            label="Smallest file to compare"
+            value={String([1, 10, 100].includes(settings.dupeMinMb) ? settings.dupeMinMb : 1)}
+            onChange={(v) => void change({ dupeMinMb: Number(v) })}
+            options={[
+              { value: '1', label: '1 MB+' },
+              { value: '10', label: '10 MB+' },
+              { value: '100', label: '100 MB+' },
+            ]}
+          />
+          {(disks?.length ?? 0) > 1 && (
+            <button type="button" className="fx-chip" aria-pressed={settings.dupeAllDrives} disabled={loading || trashing} onClick={() => void change({ dupeAllDrives: !settings.dupeAllDrives })}>
+              Other drives
+            </button>
+          )}
+          {settings.dupeFolders.map((f) => (
+            <button
+              key={f}
+              type="button"
+              className="fx-chip"
+              aria-pressed="true"
+              title={`${f} · click to stop comparing this folder`}
+              disabled={loading || trashing}
+              onClick={() => void change({ dupeFolders: settings.dupeFolders.filter((x) => x !== f) })}
+            >
+              {shortPath(f, home)}
+              <Icon name="close" />
+            </button>
+          ))}
+          <button
+            type="button"
+            className="fx-chip"
+            disabled={loading || trashing}
+            onClick={() => pickInto((p) => !settings.dupeFolders.includes(p) && void change({ dupeFolders: [...settings.dupeFolders, p] }))}
+          >
+            <Icon name="plus" />
+            Add folder
+          </button>
+          <span className="grow" />
+          <button
+            type="button"
+            className="fx-chip"
+            aria-pressed={!!prefer}
+            title={prefer ? 'Click to go back to keeping the newest copy' : 'Pick a folder whose copies are always the ones kept'}
+            onClick={() => (prefer ? void change({ dupePrefer: '' }, false) : pickInto((p) => void change({ dupePrefer: p }, false)))}
+          >
+            {prefer ? `Keeping copies in ${shortPath(prefer, home)}` : 'Prefer a folder'}
+            {prefer && <Icon name="close" />}
+          </button>
+        </div>
+      )}
 
       {!groups && (
         <section className="card-w rise">

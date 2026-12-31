@@ -331,3 +331,5 @@
 :root[data-theme='dark'] .fx-advice.keep { background: rgba(255, 93, 120, 0.1); }
 :root[data-theme='dark'] .fx-advice.safe { background: rgba(48, 209, 88, 0.1); }
 @media (prefers-reduced-motion: reduce) { .fx-actions { animation: none; } }
+
+.fx-chip .ic { width: 13px; height: 13px; }

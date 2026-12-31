@@ -444,6 +444,13 @@ function initialSettings(): Settings {
     largeFileMinMb: 500,
     confirmBeforeClean: true,
     exclusions: [],
+    dupeMinMb: 1,
+    dupeFolders: [],
+    dupeAllDrives: false,
+    dupePrefer: '',
+    schedule: 'off',
+    autoCleanSafe: false,
+    lowSpaceGb: 0,
   };
 }
 

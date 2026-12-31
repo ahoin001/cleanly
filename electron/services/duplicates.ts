@@ -6,7 +6,9 @@ import path from 'node:path';
 import type { DuplicateGroup, ScanProgress } from '../../shared/types';
 import { stopIfCancelled } from './cancel';
 import { localOnly } from './cloud';
+import { dataDriveMounts } from './disk';
 import { exclusionList, isExcluded } from './exclusions';
+import { getSettings } from './settings';
 
 type Progress = (p: ScanProgress) => void;
 
@@ -16,7 +18,7 @@ interface Entry {
   modified: number;
 }
 
-const MIN_SIZE = 1024 * 1024;
+const MB = 1024 * 1024;
 const EDGE = 64 * 1024;
 const MAX_FILES = 400_000;
 const MAX_GROUPS = 200;
@@ -26,10 +28,10 @@ const MAX_GROUPS = 200;
 const SKIP_DIRS = new Set(['node_modules', '$recycle.bin', 'system volume information', '__pycache__', 'bower_components']);
 const PACKAGE_EXT = /\.(app|photoslibrary|photolibrary|musiclibrary|tvlibrary|imovielibrary|fcpbundle|logicx|band|aplibrary|lrdata|lrlibrary|bundle|framework|plugin|kext|xcodeproj|xcworkspace|pkg|mpkg|sparsebundle|rtfd|pages|numbers|key|vmwarevm|pvm|utm)$/i;
 
-function scanRoots(): string[] {
+function scanRoots(extra: string[] = []): string[] {
   const home = os.homedir();
   const names = ['Desktop', 'Documents', 'Downloads', 'Pictures', process.platform === 'darwin' ? 'Movies' : 'Videos', 'Music'];
-  const candidates = names.map((n) => path.join(home, n));
+  const candidates = [...names.map((n) => path.join(home, n)), ...extra];
   // Windows folders are often redirected (e.g. into OneDrive); Electron knows the real locations.
   for (const key of ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music'] as const) {
     try {
@@ -54,7 +56,10 @@ function throttle(progress: Progress): Progress {
   };
 }
 
-async function walk(roots: string[], report: (seen: number, dir: string) => void, never: string[], signal?: AbortSignal): Promise<Entry[]> {
+/** Top-level folders of a data drive that hold the OS or installed apps: nothing there is the user's to dedupe. */
+const DRIVE_SKIP = /^(windows|windows\.old|program files|program files \(x86\)|programdata|recovery|system|library|private|usr|bin|sbin|opt|etc|var)$/i;
+
+async function walk(roots: string[], report: (seen: number, dir: string) => void, never: string[], minSize: number, drives: string[], signal?: AbortSignal): Promise<Entry[]> {
   const files: Entry[] = [];
   const seenInodes = new Set<string>();
   const queue: string[] = [];
@@ -95,7 +100,8 @@ async function walk(roots: string[], report: (seen: number, dir: string) => void
       }
       report(seen, dir);
       for (const name of names) {
-        if (name.startsWith('.')) continue;
+        if (name.startsWith('.') || name.startsWith('$')) continue;
+        if (DRIVE_SKIP.test(name) && drives.some((d) => path.resolve(d) === path.resolve(dir))) continue;
         const full = path.join(dir, name);
         if (never.length > 0 && isExcluded(full, never)) continue;
         // bigint keeps NTFS 64-bit file ids exact; as plain numbers distinct files could share an id.
@@ -114,7 +120,7 @@ async function walk(roots: string[], report: (seen: number, dir: string) => void
         if (!st.isFile()) continue;
         seen++;
         const size = Number(st.size);
-        if (size < MIN_SIZE) continue;
+        if (size < minSize) continue;
         // macOS iCloud "dataless" files have no local blocks; reading them would download them.
         if (process.platform === 'darwin' && st.blocks === 0n) continue;
         // Hard links, or one file reached through two scan roots, share storage: a second name is not a
@@ -187,8 +193,16 @@ function groupBy<K>(entries: Entry[], keys: (K | null)[]): [K, Entry[]][] {
 export async function scanDuplicates(progress: Progress, signal?: AbortSignal): Promise<DuplicateGroup[]> {
   const send = throttle(progress);
   send({ task: 'dupes', phase: 'Looking for files', done: 0, total: 0 });
-  const files = await walk(scanRoots(), (seen, dir) =>
-    send({ task: 'dupes', phase: 'Looking for files', done: seen, total: 0, current: dir }), await exclusionList(), signal);
+  const settings = await getSettings();
+  const drives = settings.dupeAllDrives ? await dataDriveMounts().catch(() => []) : [];
+  const files = await walk(
+    scanRoots([...settings.dupeFolders, ...drives]),
+    (seen, dir) => send({ task: 'dupes', phase: 'Looking for files', done: seen, total: 0, current: dir }),
+    await exclusionList(),
+    Math.max(1, settings.dupeMinMb) * MB,
+    drives,
+    signal,
+  );
   stopIfCancelled(signal);
 
   // Only files sharing an exact size can be duplicates.

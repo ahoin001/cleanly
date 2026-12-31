@@ -231,7 +231,23 @@ export interface Settings {
   confirmBeforeClean: boolean;
   /** folders and files Cleanly never offers and never removes */
   exclusions: string[];
+  /** Duplicates: smallest file worth comparing, in MB */
+  dupeMinMb: number;
+  /** Duplicates: extra folders to compare, besides Desktop, Documents, Downloads, Pictures, Videos and Music */
+  dupeFolders: string[];
+  /** Duplicates: also compare files on the other fixed drives */
+  dupeAllDrives: boolean;
+  /** Duplicates: when a copy lives in this folder, that is the one kept ('' = keep the newest) */
+  dupePrefer: string;
+  /** background scan while Cleanly sits in the tray */
+  schedule: Schedule;
+  /** with a scheduled scan: also clean the categories marked Safe */
+  autoCleanSafe: boolean;
+  /** notify when the system drive has less than this many GB free (0 = never) */
+  lowSpaceGb: number;
 }
+
+export type Schedule = 'off' | 'daily' | 'weekly';
 
 /** What the assistant may see: names, paths and sizes only, never file contents. */
 export interface AiContext {
