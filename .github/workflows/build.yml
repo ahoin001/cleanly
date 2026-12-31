@@ -1,7 +1,18 @@
 name: Build Cleanly
 
+# Three ways in, all ending with the installers attached to the release for a tag:
+#   - publish a release on GitHub (the usual way)
+#   - push a tag like v0.3.1
+#   - run this workflow by hand and name the tag (leave it empty for a test build)
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach files to, such as v0.3.0. Empty builds without releasing.
+        required: false
+        default: ''
+  release:
+    types: [published]
   push:
     tags:
       - 'v*'
@@ -9,11 +20,19 @@ on:
 permissions:
   contents: read
 
+# publishing a release in the UI fires both the tag push and the release event; build once
+concurrency:
+  group: build-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
+      # each platform attaches its own files, so a missing Mac runner never holds back Windows
       fail-fast: false
       matrix:
         include:
@@ -26,8 +45,11 @@ jobs:
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
@@ -35,6 +57,17 @@ jobs:
           cache: npm
 
       - run: npm ci
+
+      # the app reads its version from package.json; a mismatched tag would publish an update nobody can see
+      - name: Check the tag matches package.json
+        if: env.TAG != ''
+        shell: bash
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match package.json version $version"
+            exit 1
+          fi
 
       # bash on Windows too: PowerShell's npm.ps1 shim swallows the `--` separator
       - run: npm run ${{ matrix.script }} -- --publish never
@@ -51,20 +84,15 @@ jobs:
             release/*.blockmap
             release/latest*.yml
 
-  release:
-    name: GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
+      - name: Attach to the release
+        if: env.TAG != ''
+        uses: softprops/action-gh-release@v2
         with:
-          path: artifacts
-          merge-multiple: true
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
-          generate_release_notes: true
+          tag_name: ${{ env.TAG }}
+          fail_on_unmatched_files: true
+          files: |
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+            release/*.blockmap
+            release/latest*.yml

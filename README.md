@@ -84,9 +84,9 @@ design/          early UI explorations
 
 ### Releases
 
-Pushing a tag like `v0.3.0` runs the **Build Cleanly** workflow: Windows builds on `windows-latest`, macOS on `macos-latest`, and both are attached to a new GitHub Release. Installer file names carry no version, so the `releases/latest/download/...` links above always point to the newest build.
+Publishing a GitHub Release with a tag like `v0.3.0` (or pushing that tag) runs the **Build Cleanly** workflow: Windows builds on `windows-latest`, macOS on `macos-latest`, and each attaches its files to the release as soon as it finishes. If a build did not start or a platform failed, run the workflow by hand from the Actions tab and type the tag. Installer file names carry no version, so the `releases/latest/download/...` links above always point to the newest build.
 
-The release also carries `latest.yml`, which is how installed copies find it. To ship an update: raise `version` in `package.json`, merge, and push a matching tag. Cleanly checks GitHub Releases shortly after it starts and every six hours, and **Settings → Updates** checks on demand. The Windows installer build downloads the update when you ask, verifies its checksum and installs it on restart. The portable exe and the macOS build (not signed with a Developer ID, which macOS requires for self-updating) show the new version and open the download page.
+The release also carries `latest.yml`, which is how installed copies find it. To ship an update: raise `version` in `package.json`, merge, and publish a release with the matching tag (the build refuses a tag that does not match). Cleanly checks GitHub Releases shortly after it starts and every six hours, and **Settings → Updates** checks on demand. The Windows installer build downloads the update when you ask, verifies its checksum and installs it on restart. The portable exe and the macOS build (not signed with a Developer ID, which macOS requires for self-updating) show the new version and open the download page.
 
 ## Support
 
