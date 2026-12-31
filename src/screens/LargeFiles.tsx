@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { IconName, LargeFile } from '../../shared/types';
 import { api } from '../api';
+import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
 import { Empty, Progress, ScreenHead, Segmented } from '../components/ui';
 import { formatBytes, shortPath, splitBytes, sum, timeAgo } from '../lib/format';
@@ -39,16 +40,16 @@ const lastUsed = (f: LargeFile) => Math.max(f.accessed || 0, f.modified || 0);
 const parentDir = (p: string) => p.replace(/[\\/][^\\/]*$/, '');
 
 // results survive leaving the screen; the walk is not cheap
-let cache: { min: number; files: LargeFile[] } | null = null;
+let cache: { min: number; files: LargeFile[]; partial: boolean } | null = null;
 let pending: { min: number; promise: Promise<LargeFile[]> } | null = null;
 
 function scan(min: number): Promise<LargeFile[]> {
   if (pending && pending.min === min) return pending.promise;
   const promise = api.scanLargeFiles(min).then(
-    (files) => {
-      cache = { min, files };
+    (res) => {
+      cache = { min, files: res.files, partial: res.partial };
       pending = null;
-      return files;
+      return res.files;
     },
     (e: unknown) => {
       pending = null;
@@ -154,14 +155,14 @@ export default function LargeFiles() {
       const result = await api.trashPaths(paths);
       const moved = result.removed;
       const note = result.failed > 0 ? ` · ${result.failed} could not be moved` : '';
-      toast(`Moved ${moved} ${moved === 1 ? 'file' : 'files'} (${formatBytes(result.freed)}) to Trash${note}`, result.failed && !moved ? 'err' : 'ok');
+      toast(`Moved ${moved} ${moved === 1 ? 'file' : 'files'} (${formatBytes(result.trashed)}) to Trash${note}`, result.failed && !moved ? 'err' : 'ok');
       if (result.failed > 0) {
         await load(true);
       } else {
         const gone = new Set(paths);
         const next = (files ?? []).filter((f) => !gone.has(f.path));
         setFiles(next);
-        if (min !== null) cache = { min, files: next };
+        if (min !== null) cache = { min, files: next, partial: cache?.partial ?? false };
         setSelected(new Set());
       }
       void refreshDisk();
@@ -212,6 +213,7 @@ export default function LargeFiles() {
               <p>{prog?.phase ?? (otherDrives ? 'Checking your home folder and your other drives.' : 'Checking Downloads, Desktop, Documents, Movies and more.')}</p>
               <Progress value={prog && prog.total > 0 ? prog.done / prog.total : undefined} />
               {prog?.current && <div className="cur">{shortPath(prog.current, home)}</div>}
+              <CancelScan task="large" />
             </div>
           )}
         </section>
@@ -225,6 +227,12 @@ export default function LargeFiles() {
 
       {files && files.length > 0 && (
         <>
+          {cache?.partial && (
+            <div className="fx-hint rise">
+              <Icon name="warning" />
+              This search stopped early because there are so many files, so some large files may be missing. Use Space Map to look inside a specific folder.
+            </div>
+          )}
           <div className="fx-filters rise" style={{ animationDelay: '0.04s' }}>
             {FILTERS.map((f) => (
               <button

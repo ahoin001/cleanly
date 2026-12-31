@@ -46,7 +46,10 @@ export interface JunkCategory {
 }
 
 export interface CleanResult {
+  /** bytes that really left the disk */
   freed: number;
+  /** bytes moved to the Trash / Recycle Bin: the space comes back when the bin is emptied */
+  trashed: number;
   removed: number;
   failed: number;
   skipped: string[];      // short human-readable notes ("12 files in use")
@@ -60,6 +63,8 @@ export interface SpaceNode {
   icon: IconName;
   reclaimable: number;    // bytes inside that are junk / old downloads
   children?: SpaceNode[];
+  /** on the root: the walk hit its entry limit or was cut short, so sizes are lower bounds */
+  partial?: boolean;
 }
 
 export interface LargeFile {
@@ -69,6 +74,12 @@ export interface LargeFile {
   modified: number;
   accessed: number;
   kind: 'video' | 'archive' | 'disk-image' | 'installer' | 'audio' | 'photo' | 'document' | 'other';
+}
+
+export interface LargeFileScan {
+  files: LargeFile[];
+  /** the walk hit its entry limit, so some files may be missing */
+  partial: boolean;
 }
 
 export interface DuplicateGroup {
@@ -127,6 +138,8 @@ export interface Settings {
   theme: Theme;
   largeFileMinMb: number;
   confirmBeforeClean: boolean;
+  /** folders and files Cleanly never offers and never removes */
+  exclusions: string[];
 }
 
 /** What the assistant may see: names, paths and sizes only, never file contents. */
@@ -187,7 +200,7 @@ export interface CleanlyApi {
   /** root = undefined for the home folder, or the mount of a drive from disks() */
   scanSpaces(root?: string): Promise<SpaceNode>;
   /** scans the home folder plus every other fixed drive */
-  scanLargeFiles(minBytes: number): Promise<LargeFile[]>;
+  scanLargeFiles(minBytes: number): Promise<LargeFileScan>;
   scanDuplicates(): Promise<DuplicateGroup[]>;
   trashPaths(paths: string[]): Promise<CleanResult>;
   revealPath(path: string): Promise<void>;
@@ -204,6 +217,10 @@ export interface CleanlyApi {
   startTip(req: TipRequest): Promise<{ url: string }>;
   sendFeedback(payload: FeedbackPayload): Promise<FeedbackResult>;
   openExternal(url: string): Promise<void>;
+  /** stops the running scans of that kind; they reject with "Scan cancelled" */
+  cancelScan(task: ScanProgress['task']): Promise<void>;
+  /** native folder picker; null when the user backs out */
+  pickFolder(): Promise<string | null>;
   onProgress(cb: (p: ScanProgress) => void): () => void;
 }
 
@@ -212,6 +229,7 @@ export const API_METHODS = [
   'system', 'disk', 'disks', 'fileIcons', 'scanJunk', 'cleanJunk', 'scanSpaces', 'scanLargeFiles', 'scanDuplicates', 'trashPaths',
   'revealPath', 'startupItems', 'setStartupItem', 'installedApps', 'uninstallApp', 'protection', 'getSettings',
   'setSettings', 'setApiKey', 'askAi', 'tipsProfile', 'startTip', 'sendFeedback', 'openExternal',
+  'cancelScan', 'pickFolder',
 ] as const satisfies readonly Exclude<keyof CleanlyApi, 'onProgress'>[];
 
 export type ApiMethod = (typeof API_METHODS)[number];

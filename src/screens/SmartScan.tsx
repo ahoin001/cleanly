@@ -173,7 +173,7 @@ export default function SmartScan() {
     const res = await cleanJunk(safeIds);
     if (!res) return;
     const note = res.skipped.length ? ` · ${res.skipped.slice(0, 2).join(', ')}` : res.failed ? ` · ${res.failed} in use, skipped` : '';
-    toast(`Freed ${formatBytes(res.freed)}${note}`);
+    toast(`Freed ${formatBytes(res.freed)}${res.trashed > 0 ? ` · ${formatBytes(res.trashed)} moved to Trash` : ''}${note}`);
   }, [canClean, settings, armed, cleanJunk, safeIds, toast]);
 
   const rescan = useCallback(() => {

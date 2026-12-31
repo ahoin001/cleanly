@@ -420,6 +420,7 @@ function initialSettings(): Settings {
     theme: 'system',
     largeFileMinMb: 500,
     confirmBeforeClean: true,
+    exclusions: [],
   };
 }
 
@@ -564,7 +565,7 @@ export function createMockApi(): CleanlyApi {
         tree.reclaimable = Math.max(0, tree.reclaimable - cut);
         large = large.filter((f) => !(f.path.startsWith(join(HOME, 'Downloads')) && now - f.accessed > 90 * DAY));
       }
-      const result: CleanResult = { freed, removed, failed, skipped };
+      const result: CleanResult = { freed, trashed: 0, removed, failed, skipped };
       return result;
     },
 
@@ -583,7 +584,7 @@ export function createMockApi(): CleanlyApi {
 
     async scanLargeFiles(minBytes) {
       await walk('large', [{ phase: 'Downloads' }, { phase: 'Videos' }, { phase: 'Documents' }, { phase: 'Pictures' }, { phase: 'Everything else' }, { phase: 'Drive D:', current: D }], 1800);
-      return clone(large.filter((f) => f.size >= minBytes).sort((a, b) => b.size - a.size));
+      return { files: clone(large.filter((f) => f.size >= minBytes).sort((a, b) => b.size - a.size)), partial: false };
     },
 
     async scanDuplicates() {
@@ -613,7 +614,7 @@ export function createMockApi(): CleanlyApi {
         }
       }
       const failed = paths.length - removed;
-      return { freed, removed, failed, skipped: failed ? [`${failed} item${failed === 1 ? ' was' : 's were'} not found`] : [] };
+      return { freed: 0, trashed: freed, removed, failed, skipped: failed ? [`${failed} item${failed === 1 ? ' was' : 's were'} not found`] : [] };
     },
 
     async revealPath() {
@@ -742,6 +743,14 @@ export function createMockApi(): CleanlyApi {
       } catch {
         /* ignore malformed links */
       }
+    },
+
+    async cancelScan() {
+      /* demo scans are too short to stop */
+    },
+
+    async pickFolder() {
+      return join(HOME, 'Documents', 'Keep');
     },
 
     onProgress(cb) {

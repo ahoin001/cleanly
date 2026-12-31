@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { JunkCategory } from '../../shared/types';
+import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
 import { CleanButton, Empty, Progress, ScreenHead } from '../components/ui';
 import { formatBytes, shortPath, splitBytes, sum } from '../lib/format';
@@ -62,7 +63,7 @@ export default function Cleanup() {
       : result.failed > 0
         ? ` · ${result.failed} in use, skipped`
         : '';
-    toast(`Freed ${formatBytes(result.freed)}${extra}`);
+    toast(`Freed ${formatBytes(result.freed)}${result.trashed > 0 ? ` · ${formatBytes(result.trashed)} moved to Trash` : ''}${extra}`);
   };
 
   const start = () => {
@@ -94,6 +95,7 @@ export default function Cleanup() {
             <p>{scanProg?.phase ?? 'Checking caches, temp folders and logs'}</p>
             <Progress value={scanProg && scanProg.total > 0 ? scanProg.done / scanProg.total : undefined} />
             {scanProg?.current && <div className="cur">{shortPath(scanProg.current, home)}</div>}
+            <CancelScan task="junk" />
           </div>
         </section>
       )}

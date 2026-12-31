@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { DiskInfo, SpaceNode } from '../../shared/types';
 import { api } from '../api';
 import { Bubbles, type BubbleDatum } from '../components/Bubbles';
+import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
 import { Empty, Progress, ScreenHead, Segmented } from '../components/ui';
 import { formatBytes, shortPath, splitBytes } from '../lib/format';
@@ -159,6 +160,7 @@ export default function SpaceMap() {
               <p>{prog?.phase ?? (source.disk ? `Walking through every folder on ${where}. A full drive can take a few minutes.` : 'Walking through your home folder. Big drives take a minute.')}</p>
               <Progress value={prog && prog.total > 0 ? prog.done / prog.total : undefined} />
               {prog?.current && <div className="cur">{shortPath(prog.current, home)}</div>}
+              <CancelScan task="spaces" />
             </div>
           ) : failed ? (
             <Empty icon="warning" title={`Couldn't map ${source.disk ? source.label : 'your folders'}`} text="Something got in the way. Give it another try.">
@@ -211,7 +213,7 @@ export default function SpaceMap() {
             )}
             <div className="fx-stage-foot">
               <i />
-              <span>Badge: something here can be cleaned</span>
+              <span>{tree.partial ? 'This map stopped early, so real sizes are at least this big' : 'Badge: something here can be cleaned'}</span>
               <span className="grow" />
               {busy && (
                 <>

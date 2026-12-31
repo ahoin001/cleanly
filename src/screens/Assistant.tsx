@@ -137,7 +137,7 @@ export default function Assistant() {
     if (largeFiles) return largeFiles;
     try {
       const found = await api.scanLargeFiles(LARGE_MIN);
-      const ctx = [...found]
+      const ctx = [...found.files]
         .sort((a, b) => b.size - a.size)
         .slice(0, 60)
         .map((f) => ({ path: f.path, size: f.size, modified: f.modified }));

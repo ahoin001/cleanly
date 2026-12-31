@@ -12,6 +12,7 @@ const DEFAULTS: StoredSettings = {
   theme: 'system',
   largeFileMinMb: 500,
   confirmBeforeClean: true,
+  exclusions: [],
 };
 
 const PROVIDERS: readonly AiProvider[] = ['claude', 'chatgpt'];
@@ -19,6 +20,21 @@ const BACKGROUNDS: readonly Background[] = ['mist', 'grid', 'dots', 'grain'];
 const THEMES: readonly Theme[] = ['light', 'dark', 'system'];
 const MIN_LARGE_MB = 10;
 const MAX_LARGE_MB = 100_000;
+const MAX_PATHS = 200;
+
+/** A list of absolute local paths from the renderer or from disk: bad entries are dropped, duplicates collapse. */
+function pathList(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error('That list of folders is not valid.');
+  const out: string[] = [];
+  for (const v of value) {
+    if (typeof v !== 'string' || v.length === 0 || v.length > 1024 || v.includes('\0') || !path.isAbsolute(v)) continue;
+    // no network paths: checking one would make Windows contact that host
+    if (/^[\\/]{2}/.test(v)) continue;
+    const clean = path.resolve(v);
+    if (!out.some((o) => o.toLowerCase() === clean.toLowerCase())) out.push(clean);
+  }
+  return out.slice(0, MAX_PATHS);
+}
 
 let cachedSettings: StoredSettings | null = null;
 let cachedKeys: StoredKeys | null = null;
@@ -78,6 +94,9 @@ function validatePatch(patch: unknown): Partial<StoredSettings> {
       case 'confirmBeforeClean':
         if (typeof value !== 'boolean') throw new Error('Confirm before clean must be on or off.');
         out.confirmBeforeClean = value;
+        break;
+      case 'exclusions':
+        out.exclusions = pathList(value);
         break;
       default:
         // hasClaudeKey / hasOpenAiKey and anything else are not writable here.

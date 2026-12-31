@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { DuplicateGroup, IconName } from '../../shared/types';
 import { api } from '../api';
+import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
 import { Empty, Progress, ScreenHead } from '../components/ui';
 import { formatBytes, formatDate, shortPath, splitBytes, sum } from '../lib/format';
@@ -117,7 +118,7 @@ export default function Duplicates() {
       const result = await api.trashPaths(paths);
       const moved = result.removed;
       const note = result.failed > 0 ? ` · ${result.failed} could not be moved` : '';
-      toast(`Moved ${moved} ${moved === 1 ? 'copy' : 'copies'} (${formatBytes(result.freed)}) to Trash${note}`, result.failed && !moved ? 'err' : 'ok');
+      toast(`Moved ${moved} ${moved === 1 ? 'copy' : 'copies'} (${formatBytes(result.trashed)}) to Trash${note}`, result.failed && !moved ? 'err' : 'ok');
       if (result.failed > 0) {
         await load(true);
       } else {
@@ -177,6 +178,7 @@ export default function Duplicates() {
               <p>{prog?.phase ? `${prog.phase}. ` : ''}We check contents byte by byte, so this can take a minute or two. Feel free to look around meanwhile.</p>
               <Progress value={prog && prog.total > 0 ? prog.done / prog.total : undefined} />
               {prog?.current && <div className="cur">{shortPath(prog.current, home)}</div>}
+              <CancelScan task="dupes" />
             </div>
           )}
         </section>

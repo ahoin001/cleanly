@@ -245,6 +245,55 @@ export default function Settings() {
         <section className="card-w panel sy-wide">
           <div className="sy-set-head">
             <span className="chip-ico">
+              <Icon name="lock" />
+            </span>
+            <h2>Never touch</h2>
+            <span style={{ flex: 1 }} />
+            {spin('exclusions')}
+            <button
+              type="button"
+              className="btn small"
+              onClick={() =>
+                void api.pickFolder().then(
+                  (p) => {
+                    if (p && !settings.exclusions.some((e) => e.toLowerCase() === p.toLowerCase())) void save('exclusions', { exclusions: [...settings.exclusions, p] });
+                  },
+                  () => toast('Could not open the folder picker', 'err'),
+                )
+              }
+            >
+              <Icon name="plus" />
+              Add folder
+            </button>
+          </div>
+          {settings.exclusions.length === 0 ? (
+            <p className="sy-note" style={{ margin: 0 }}>
+              Folders you add here are never offered for cleaning and never removed, on every screen.
+            </p>
+          ) : (
+            settings.exclusions.map((p) => (
+              <div key={p} className="sy-opt">
+                <span className="chip-ico">
+                  <Icon name="folder" />
+                </span>
+                <div className="grow">
+                  <b className="mono" style={{ fontWeight: 500, wordBreak: 'break-all' }}>{p}</b>
+                </div>
+                <button
+                  type="button"
+                  className="btn small ghost"
+                  onClick={() => void save('exclusions', { exclusions: settings.exclusions.filter((e) => e !== p) })}
+                >
+                  Remove
+                </button>
+              </div>
+            ))
+          )}
+        </section>
+
+        <section className="card-w panel sy-wide">
+          <div className="sy-set-head">
+            <span className="chip-ico">
               <Icon name="assist" />
             </span>
             <h2>Assistant</h2>

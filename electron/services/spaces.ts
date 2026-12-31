@@ -99,13 +99,15 @@ const sum = (nodes: SpaceNode[], key: 'size' | 'reclaimable') => nodes.reduce((s
 /** Shared state of one scan: entry budget, throttled progress and step counter. */
 class Scan {
   budget = MAX_ENTRIES;
+  /** a walk was cut short or never started: the numbers are lower bounds */
+  partial = false;
   done = 0;
   total = 0;
   private last = 0;
   readonly cutoff = Date.now() - OLD_MS;
   readonly known = knownFolders();
 
-  constructor(private readonly progress: Progress) {}
+  constructor(private readonly progress: Progress, readonly signal?: AbortSignal) {}
 
   step(phase: string, current?: string) {
     this.progress({ task: 'spaces', phase, done: this.done, total: this.total, current });
@@ -131,7 +133,10 @@ interface MeasureOpts {
 
 /** Walks one folder; its direct children become the drill-down level. Null when empty or out of budget. */
 async function measure(scan: Scan, dir: string, opts: MeasureOpts): Promise<SpaceNode | null> {
-  if (scan.budget <= 0) return null;
+  if (scan.budget <= 0) {
+    scan.partial = true;
+    return null;
+  }
   const phase = `Measuring ${opts.label}`;
   scan.step(phase);
   const isDownloads = samePath(dir, scan.known.downloads);
@@ -140,6 +145,7 @@ async function measure(scan: Scan, dir: string, opts: MeasureOpts): Promise<Spac
   const prefix = dir.length + (dir.endsWith(path.sep) ? 0 : 1);
 
   const stats = await walk(dir, {
+    signal: scan.signal,
     maxEntries: scan.budget,
     skipDir: (p) => (!!opts.exclude && samePath(p, opts.exclude)) || !!opts.skip?.(p),
     onDir: (p, depth) => {
@@ -154,13 +160,14 @@ async function measure(scan: Scan, dir: string, opts: MeasureOpts): Promise<Spac
         b = { size: 0, reclaimable: 0, isDir: cut >= 0 };
         buckets.set(key, b);
       }
-      b.size += f.size;
-      if (isDownloads && Math.max(f.mtimeMs, f.birthtimeMs || 0) < scan.cutoff) b.reclaimable += f.size;
-      else if (isAppData && CACHE_SEGMENT.test(rel)) b.reclaimable += f.size;
+      b.size += f.onDisk;
+      if (isDownloads && Math.max(f.mtimeMs, f.birthtimeMs || 0) < scan.cutoff) b.reclaimable += f.onDisk;
+      else if (isAppData && CACHE_SEGMENT.test(rel)) b.reclaimable += f.onDisk;
     },
     onTick: (_n, current) => scan.tick(phase, current),
   });
   scan.budget -= stats.files + stats.dirs;
+  if (stats.truncated) scan.partial = true;
   scan.done++;
   if (stats.bytes <= 0) return null;
 
@@ -289,7 +296,7 @@ async function scanHome(scan: Scan): Promise<SpaceNode> {
   children.sort((a, b) => b.size - a.size);
   scan.done = scan.total;
   scan.step('Done');
-  return { name: 'Home', path: home, size: sum(children, 'size'), kind: 'folder', icon: 'user', reclaimable: sum(children, 'reclaimable'), children };
+  return { name: 'Home', path: home, size: sum(children, 'size'), kind: 'folder', icon: 'user', reclaimable: sum(children, 'reclaimable'), children, partial: scan.partial };
 }
 
 async function scanDrive(scan: Scan, disk: DiskInfo): Promise<SpaceNode> {
@@ -360,12 +367,13 @@ async function scanDrive(scan: Scan, disk: DiskInfo): Promise<SpaceNode> {
     icon: 'layers',
     reclaimable: sum(children, 'reclaimable'),
     children,
+    partial: scan.partial,
   };
 }
 
 /** Breaks down the home folder (root undefined) or a whole fixed drive by size, two levels deep. */
-export async function scanSpaces(progress: Progress, root?: unknown): Promise<SpaceNode> {
-  const scan = new Scan(progress);
+export async function scanSpaces(progress: Progress, root?: unknown, signal?: AbortSignal): Promise<SpaceNode> {
+  const scan = new Scan(progress, signal);
   if (root === undefined || root === null) return scanHome(scan);
   if (typeof root !== 'string' || root.length === 0 || root.length > 260 || root.includes('\0')) {
     throw new Error('That drive is not available');

@@ -3,6 +3,8 @@ import { promises as fsp, type Dirent } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { CleanResult, IconName, JunkCategory, ScanProgress } from '../../shared/types';
+import { stopIfCancelled } from './cancel';
+import { exclusionList, holdsExcluded, isExcluded } from './exclusions';
 import { deleteCacheEntry, isSafeUserPath, trashPaths } from './trash';
 import {
   DAY_MS,
@@ -408,7 +410,7 @@ interface Measured {
 }
 
 /** Sizes what a clean would remove: every entry inside each root, minus excluded and too-fresh files. */
-async function measureCache(def: Def, roots: Root[], onTick: (current: string) => void): Promise<Measured> {
+async function measureCache(def: Def, roots: Root[], onTick: (current: string) => void, signal?: AbortSignal): Promise<Measured> {
   const cutoff = def.keepNewerThanMs ? Date.now() - def.keepNewerThanMs : undefined;
   const out: Measured = { size: 0, count: 0, locations: [] };
   for (const root of roots) {
@@ -417,6 +419,7 @@ async function measureCache(def: Def, roots: Root[], onTick: (current: string) =
     let bytes = 0;
     const top = (p: string) => lower(path.relative(root.path, p).split(path.sep)[0]);
     await walk(root.path, {
+      signal,
       maxEntries: SCAN_CAP,
       skipDir: (_p, name, depth) => depth === 1 && excluded.has(lower(name)),
       onDir: (p, depth) => {
@@ -426,7 +429,7 @@ async function measureCache(def: Def, roots: Root[], onTick: (current: string) =
         if (f.depth === 1 && excluded.has(lower(f.name))) return;
         // Same freshness rule as deleteCacheEntry, so the size shown matches what a clean removes.
         if (cutoff !== undefined && newest(f) >= cutoff) return;
-        bytes += f.size;
+        bytes += f.onDisk;
         entries.add(top(f.path));
       },
       onTick: (_n, current) => onTick(current),
@@ -449,6 +452,7 @@ async function findOldDownloads(): Promise<{ paths: string[]; size: number; fold
   const folder = knownFolder('downloads');
   const cutoff = Date.now() - OLD_DOWNLOAD_MS;
   const result = { paths: [] as string[], size: 0, folder };
+  const sizes = new Map<string, number>();
   let list: Dirent[];
   try {
     list = await fsp.readdir(folder, { withFileTypes: true });
@@ -465,6 +469,7 @@ async function findOldDownloads(): Promise<{ paths: string[]; size: number; fold
         if (touched(st) < cutoff) {
           result.paths.push(p);
           result.size += st.size;
+          sizes.set(p, st.size);
         }
         return;
       }
@@ -476,7 +481,7 @@ async function findOldDownloads(): Promise<{ paths: string[]; size: number; fold
         signal: ctrl.signal,
         maxEntries: 200_000,
         onFile: (f) => {
-          size += f.size;
+          size += f.onDisk;
           if (touched(f) >= cutoff) {
             fresh = true;
             ctrl.abort();
@@ -488,12 +493,20 @@ async function findOldDownloads(): Promise<{ paths: string[]; size: number; fold
       if (!fresh) {
         result.paths.push(p);
         result.size += size;
+        sizes.set(p, size);
       }
     } catch {
       // unreadable: leave it alone
     }
   });
-  result.paths = result.paths.filter((p) => isSafeUserPath(p));
+  const never = await exclusionList();
+  const kept = new Set(result.paths.filter((p) => isSafeUserPath(p) && !isExcluded(p, never) && !holdsExcluded(p, never)));
+  if (kept.size !== result.paths.length) {
+    // sizes were summed per entry above; recount for what is left
+    result.size = 0;
+    for (const p of kept) result.size += sizes.get(p) ?? 0;
+  }
+  result.paths = [...kept];
   return result;
 }
 
@@ -531,7 +544,15 @@ async function measureRecycleBin(): Promise<{ count: number; size: number }> {
   }
 }
 
-async function measure(def: Def, onTick: (current: string) => void): Promise<Measured> {
+/** A def's roots minus anything on the "never touch" list. A root that holds an excluded path is left alone whole. */
+async function activeRoots(def: Def): Promise<Root[]> {
+  const roots = (await def.roots?.()) ?? [];
+  const never = await exclusionList();
+  if (never.length === 0) return roots;
+  return roots.filter((r) => !isExcluded(r.path, never) && !holdsExcluded(r.path, never));
+}
+
+async function measure(def: Def, onTick: (current: string) => void, signal?: AbortSignal): Promise<Measured> {
   if (def.kind === 'recycle') {
     const r = await measureRecycleBin();
     return { size: r.size, count: r.count, locations: ['Recycle Bin'] };
@@ -540,15 +561,15 @@ async function measure(def: Def, onTick: (current: string) => void): Promise<Mea
     const r = await findOldDownloads();
     return { size: r.size, count: r.paths.length, locations: r.paths.length ? [displayPath(r.folder)] : [] };
   }
-  const roots = (await def.roots?.()) ?? [];
-  return measureCache(def, roots, onTick);
+  return measureCache(def, await activeRoots(def), onTick, signal);
 }
 
-export async function scanJunk(progress: Progress): Promise<JunkCategory[]> {
+export async function scanJunk(progress: Progress, signal?: AbortSignal): Promise<JunkCategory[]> {
   const defs = platformDefs();
   const found: JunkCategory[] = [];
   for (let i = 0; i < defs.length; i++) {
     const def = defs[i];
+    stopIfCancelled(signal);
     progress({ task: 'junk', phase: def.name, done: i, total: defs.length });
     let last = 0;
     const onTick = (current: string) => {
@@ -558,7 +579,7 @@ export async function scanJunk(progress: Progress): Promise<JunkCategory[]> {
       progress({ task: 'junk', phase: def.name, done: i, total: defs.length, current: displayPath(current) });
     };
     try {
-      const m = await measure(def, onTick);
+      const m = await measure(def, onTick, signal);
       if (m.size <= 0) continue;
       found.push({
         id: def.id,
@@ -587,7 +608,7 @@ interface Tally {
 }
 
 async function cleanCache(def: Def, tally: Tally): Promise<void> {
-  const roots = (await def.roots?.()) ?? [];
+  const roots = await activeRoots(def);
   const modifiedBefore = def.keepNewerThanMs ? Date.now() - def.keepNewerThanMs : undefined;
   for (const root of roots) {
     const excluded = new Set((root.exclude ?? []).map(lower));
@@ -635,7 +656,7 @@ export async function cleanJunk(ids: unknown, progress: Progress): Promise<Clean
   const defs = platformDefs()
     .filter((d) => wanted.has(d.id))
     .sort((a, b) => binFirst(a) - binFirst(b));
-  const result: CleanResult = { freed: 0, removed: 0, failed: 0, skipped: [] };
+  const result: CleanResult = { freed: 0, trashed: 0, removed: 0, failed: 0, skipped: [] };
   let locked = 0;
   let refused = 0;
   let deniedOther = 0;
@@ -657,7 +678,8 @@ export async function cleanJunk(ids: unknown, progress: Progress): Promise<Clean
       if (def.kind === 'downloads') {
         const { paths } = await findOldDownloads();
         const r = await trashPaths(paths);
-        result.freed += r.freed;
+        // still on the disk until the bin is emptied, so not counted as freed
+        result.trashed += r.trashed;
         result.removed += r.removed;
         result.failed += r.failed;
         result.skipped.push(...r.skipped.map((s) => `Old downloads: ${s}`));

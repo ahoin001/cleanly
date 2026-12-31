@@ -1,5 +1,5 @@
 import './boot';
-import { app, BrowserWindow, ipcMain, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,7 @@ import {
 } from '../shared/types';
 import { askAi } from './services/ai';
 import { listApps, uninstallApp } from './services/apps';
+import { cancelTask, withTask } from './services/cancel';
 import { getDisk, listDisks } from './services/disk';
 import { getFileIcons } from './services/icons';
 import { scanDuplicates } from './services/duplicates';
@@ -106,11 +107,11 @@ const handlers: Handlers = {
   disk: () => getDisk(),
   disks: () => listDisks(),
   fileIcons: (paths) => getFileIcons(paths),
-  scanJunk: () => scanJunk(progress),
+  scanJunk: () => withTask('junk', (signal) => scanJunk(progress, signal)),
   cleanJunk: (ids) => cleanJunk(ids, progress),
-  scanSpaces: (root) => scanSpaces(progress, root),
-  scanLargeFiles: (minBytes) => scanLargeFiles(minBytes, progress),
-  scanDuplicates: () => scanDuplicates(progress),
+  scanSpaces: (root) => withTask('spaces', (signal) => scanSpaces(progress, root, signal)),
+  scanLargeFiles: (minBytes) => withTask('large', (signal) => scanLargeFiles(minBytes, progress, signal)),
+  scanDuplicates: () => withTask('dupes', (signal) => scanDuplicates(progress, signal)),
   trashPaths: (paths) => trashPaths(paths),
   revealPath: async (p) => {
     shell.showItemInFolder(revealablePath(p));
@@ -137,6 +138,12 @@ const handlers: Handlers = {
   sendFeedback: (payload) => sendFeedback(payload, systemInfo()),
   openExternal: async (url) => {
     if (isSafeExternal(url)) await shell.openExternal(url);
+  },
+  cancelScan: async (task) => cancelTask(task),
+  pickFolder: async () => {
+    if (!win) return null;
+    const res = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Choose a folder' });
+    return res.canceled || !res.filePaths[0] ? null : res.filePaths[0];
   },
 };
 
