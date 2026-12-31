@@ -26,7 +26,7 @@ export interface DiskInfo {
 }
 
 export interface ScanProgress {
-  task: 'junk' | 'spaces' | 'large' | 'dupes' | 'clean' | 'apps';
+  task: 'junk' | 'spaces' | 'large' | 'dupes' | 'clean' | 'apps' | 'uninstall' | 'leftovers';
   phase: string;        // human readable, e.g. "Browser caches"
   done: number;
   total: number;        // 0 when unknown
@@ -112,6 +112,73 @@ export interface InstalledApp {
   /** file to take the app's real icon from (exe, ico or .app); pass it to fileIcons() */
   iconPath?: string;
   canUninstall: boolean;
+}
+
+export type UninstallMode = 'uninstall' | 'force' | 'reset';
+
+/** What Cleanly recorded about an app before touching it. */
+export interface UninstallPlan {
+  id: string;
+  name: string;
+  installDir?: string;
+  /** programs of this app that are open right now */
+  running: { pid: number; name: string }[];
+  /** false when the app's own uninstaller is missing: only a forced removal is possible */
+  hasUninstaller: boolean;
+}
+
+export interface UninstallOutcome {
+  /** removed: gone. not-removed: the uninstaller was closed or cancelled. missing: there is no uninstaller to run. */
+  status: 'removed' | 'not-removed' | 'missing' | 'failed';
+  message: string;
+}
+
+export type LeftoverKind = 'folder' | 'file' | 'registry' | 'startup' | 'shortcut' | 'task' | 'service' | 'receipt';
+export type Confidence = 'high' | 'medium' | 'low';
+
+/** Something an app left behind. The interface sends back ids only. */
+export interface Leftover {
+  id: string;
+  appId: string;
+  appName: string;
+  kind: LeftoverKind;
+  /** short name */
+  label: string;
+  /** where it is (path, registry key or task name) */
+  detail: string;
+  size: number;
+  /** high = ticked for you, medium = shown, low = hidden until asked for */
+  confidence: Confidence;
+  reason: string;
+  /** removing it shows the system's permission prompt */
+  needsAdmin: boolean;
+  /** cannot be put back from the Trash or from a backup */
+  permanent: boolean;
+}
+
+export interface RemovalResult extends CleanResult {
+  /** the History entry for this removal, when anything was removed */
+  historyId: string | null;
+}
+
+export interface HistoryEntry {
+  id: string;
+  at: number;
+  kind: 'clean' | 'trash' | 'uninstall' | 'leftovers' | 'system';
+  title: string;
+  freed: number;
+  trashed: number;
+  removed: number;
+  /** what was removed, for display; capped */
+  items: string[];
+  /** how many more items there were than `items` shows */
+  more: number;
+  note?: string;
+  /** files from this entry went to the Trash / Recycle Bin */
+  inTrash: boolean;
+  /** registry settings can be put back */
+  canUndo: boolean;
+  undone: boolean;
 }
 
 export interface ProtectionStatus {
@@ -207,7 +274,17 @@ export interface CleanlyApi {
   startupItems(): Promise<StartupItem[]>;
   setStartupItem(id: string, enabled: boolean): Promise<StartupItem[]>;
   installedApps(): Promise<InstalledApp[]>;
-  uninstallApp(id: string): Promise<{ ok: boolean; message: string }>;
+  /** records what belongs to the app; call before anything is removed */
+  uninstallPlan(id: string): Promise<UninstallPlan>;
+  closeApp(id: string): Promise<{ ok: boolean; message: string }>;
+  /** runs the app's own uninstaller and waits until it has finished */
+  runUninstaller(id: string): Promise<UninstallOutcome>;
+  scanLeftovers(ids: string[], mode: UninstallMode): Promise<Leftover[]>;
+  removeLeftovers(ids: string[]): Promise<RemovalResult>;
+  history(): Promise<HistoryEntry[]>;
+  /** puts back the registry settings a History entry removed */
+  undoHistory(id: string): Promise<{ ok: boolean; message: string }>;
+  openTrash(): Promise<void>;
   protection(): Promise<ProtectionStatus>;
   getSettings(): Promise<Settings>;
   setSettings(patch: Partial<Omit<Settings, 'hasClaudeKey' | 'hasOpenAiKey'>>): Promise<Settings>;
@@ -227,7 +304,7 @@ export interface CleanlyApi {
 /** Names of the request/response methods, used to wire IPC in preload and main. */
 export const API_METHODS = [
   'system', 'disk', 'disks', 'fileIcons', 'scanJunk', 'cleanJunk', 'scanSpaces', 'scanLargeFiles', 'scanDuplicates', 'trashPaths',
-  'revealPath', 'startupItems', 'setStartupItem', 'installedApps', 'uninstallApp', 'protection', 'getSettings',
+  'revealPath', 'startupItems', 'setStartupItem', 'installedApps', 'uninstallPlan', 'closeApp', 'runUninstaller', 'scanLeftovers', 'removeLeftovers', 'history', 'undoHistory', 'openTrash', 'protection', 'getSettings',
   'setSettings', 'setApiKey', 'askAi', 'tipsProfile', 'startTip', 'sendFeedback', 'openExternal',
   'cancelScan', 'pickFolder',
 ] as const satisfies readonly Exclude<keyof CleanlyApi, 'onProgress'>[];

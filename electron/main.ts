@@ -13,10 +13,12 @@ import {
   type Theme,
 } from '../shared/types';
 import { askAi } from './services/ai';
-import { listApps, uninstallApp } from './services/apps';
+import { listApps } from './services/apps';
 import { cancelTask, withTask } from './services/cancel';
 import { getDisk, listDisks } from './services/disk';
 import { getFileIcons } from './services/icons';
+import { listHistory } from './services/history';
+import { closeApp, openTrash, removeLeftovers, runUninstaller, scanLeftovers, undoHistory, uninstallPlan } from './services/uninstall';
 import { scanDuplicates } from './services/duplicates';
 import { sendFeedback } from './services/feedback';
 import { cleanJunk, scanJunk } from './services/junk';
@@ -119,7 +121,14 @@ const handlers: Handlers = {
   startupItems: () => listStartup(),
   setStartupItem: (id, enabled) => setStartup(id, enabled),
   installedApps: () => listApps(),
-  uninstallApp: (id) => uninstallApp(id),
+  uninstallPlan: (id) => uninstallPlan(id),
+  closeApp: (id) => closeApp(id),
+  runUninstaller: (id) => runUninstaller(id, progress),
+  scanLeftovers: (ids, mode) => withTask('leftovers', (signal) => scanLeftovers(ids, mode, progress, signal)),
+  removeLeftovers: (ids) => removeLeftovers(ids, progress),
+  history: () => listHistory(),
+  undoHistory: (id) => undoHistory(id),
+  openTrash: () => openTrash(),
   protection: () => getProtection(),
   getSettings: () => getSettings(),
   setSettings: async (patch) => {

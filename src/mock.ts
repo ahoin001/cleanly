@@ -5,10 +5,12 @@ import type {
   DiskInfo,
   DuplicateGroup,
   FeedbackResult,
+  HistoryEntry,
   IconName,
   InstalledApp,
   JunkCategory,
   LargeFile,
+  Leftover,
   ProtectionStatus,
   ScanProgress,
   Settings,
@@ -450,6 +452,10 @@ export function createMockApi(): CleanlyApi {
   const treeD = initialDriveD();
   let startup = initialStartup();
   let apps = initialApps();
+  const gone = new Map<string, InstalledApp>();
+  const closed = new Set<string>();
+  let leftovers: Leftover[] = [];
+  const history: HistoryEntry[] = [];
   let settings = initialSettings();
   const total = 512 * GB;
   let used = 389 * GB;
@@ -641,14 +647,118 @@ export function createMockApi(): CleanlyApi {
       return clone(apps);
     },
 
-    async uninstallApp(id) {
-      await wait(800, 1200);
+    async uninstallPlan(id) {
+      await wait(200, 500);
+      const app = apps.find((a) => a.id === id) ?? gone.get(id);
+      if (!app) throw new Error('That app is no longer installed');
+      const running = ['discord', 'spotify', 'slack'].includes(id) && !closed.has(id) && apps.some((a) => a.id === id) ? [{ pid: 4242, name: app.name }] : [];
+      // WinRAR stands in for an app whose uninstaller was deleted
+      return { id, name: app.name, installDir: app.path, running, hasUninstaller: id !== 'winrar' };
+    },
+
+    async closeApp(id) {
+      await wait(600, 1100);
+      closed.add(id);
+      return { ok: true, message: 'Closed' };
+    },
+
+    async runUninstaller(id) {
       const app = apps.find((a) => a.id === id);
-      if (!app) return { ok: false, message: 'That app is no longer installed' };
-      if (!app.canUninstall) return { ok: false, message: `${app.name} is part of Windows and cannot be removed here` };
+      if (!app) return { status: 'failed', message: 'That app is no longer installed' };
+      if (id === 'winrar') return { status: 'missing', message: `The uninstaller for ${app.name} is missing from the disk` };
+      emit({ task: 'uninstall', phase: `Waiting for ${app.name}'s uninstaller`, done: 0, total: 0 });
+      await wait(1400, 2200);
       apps = apps.filter((a) => a.id !== id);
+      gone.set(id, app);
       if (app.size) used = Math.max(0, used - app.size);
-      return { ok: true, message: `${app.name} was uninstalled` };
+      return { status: 'removed', message: `${app.name} was uninstalled` };
+    },
+
+    async scanLeftovers(ids, mode) {
+      await walk('leftovers', [{ phase: 'Looking through app data' }, { phase: 'Measuring' }], 1300);
+      leftovers = [];
+      let n = 0;
+      for (const id of ids) {
+        const app = apps.find((a) => a.id === id) ?? gone.get(id);
+        if (!app) continue;
+        const short = app.name.split(' ')[0];
+        const vendor = (app.publisher ?? '').split(/[ ,]/)[0];
+        const L = (kind: Leftover['kind'], label: string, detail: string, mb: number, confidence: Leftover['confidence'], reason: string, needsAdmin = false): Leftover => ({
+          id: `lf:${id}:${n++}`, appId: id, appName: app.name, kind, label, detail, size: Math.round(mb * MB), confidence, reason, needsAdmin,
+          permanent: needsAdmin && kind !== 'registry',
+        });
+        const data = [
+          L('folder', app.name, `~/AppData/Roaming/${app.name}`, 180 + (app.name.length % 7) * 31, 'high', 'Named after the app and holds its own program files'),
+          L('folder', app.name, `~/AppData/Local/${vendor}/${app.name}`, 64, 'medium', `Named after the app, inside a ${vendor} folder`),
+          L('folder', short, `~/AppData/Local/${short}`, 22, 'low', 'Only the name is similar'),
+        ];
+        if (mode === 'reset') {
+          leftovers.push(...data.slice(0, 2));
+          continue;
+        }
+        if (mode === 'force') {
+          leftovers.push(L('folder', app.name, app.path ?? '', (app.size ?? 0) / MB, 'high', "The app's install folder", true));
+          leftovers.push(L('registry', `Registry settings: ${app.name}`, `HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${app.name}`, 0, 'high', "The app's entry in the installed programs list", true));
+        }
+        leftovers.push(
+          ...data,
+          L('registry', `Registry settings: ${app.name}`, `HKEY_CURRENT_USER\\Software\\${vendor}\\${app.name}`, 0, 'high', `Named after the app, inside a ${vendor} key`),
+          L('shortcut', `Shortcut: ${app.name}`, `~/Desktop/${app.name}.lnk`, 0.002, 'high', "Points into the app's install folder"),
+          L('startup', `Startup entry: ${short}Update`, `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\${short}Update`, 0, 'high', "Starts a program in the app's install folder"),
+          L('task', `Scheduled task: ${short} Updater`, `\\${short} Updater`, 0, 'high', "Runs a program in the app's install folder", true),
+          L('folder', app.name, `C:\\ProgramData\\${app.name}`, 12, 'medium', 'Named after the app', true),
+        );
+      }
+      const rank = { high: 0, medium: 1, low: 2 };
+      leftovers.sort((a, b) => rank[a.confidence] - rank[b.confidence] || b.size - a.size);
+      return clone(leftovers);
+    },
+
+    async removeLeftovers(ids) {
+      await wait(700, 1300);
+      const picked = leftovers.filter((l) => ids.includes(l.id));
+      leftovers = leftovers.filter((l) => !ids.includes(l.id));
+      const admin = picked.filter((l) => l.needsAdmin);
+      const freed = admin.reduce((n, l) => n + l.size, 0);
+      const trashed = picked.filter((l) => !l.needsAdmin).reduce((n, l) => n + l.size, 0);
+      used = Math.max(0, used - freed);
+      // a forced removal takes the app out of the list
+      for (const l of picked) {
+        const app = apps.find((a) => a.id === l.appId);
+        if (app && l.detail === app.path) {
+          apps = apps.filter((a) => a.id !== app.id);
+          gone.set(app.id, app);
+        }
+      }
+      if (picked.length === 0) return { freed: 0, trashed: 0, removed: 0, failed: 0, skipped: [], historyId: null };
+      const names = [...new Set(picked.map((l) => l.appName))];
+      const hasReg = picked.some((l) => l.kind === 'registry' || l.kind === 'startup');
+      const entry: HistoryEntry = {
+        id: `h${history.length + 1}-${Date.now()}`, at: Date.now(), kind: 'leftovers',
+        title: names.length === 1 ? `Leftovers of ${names[0]}` : `Leftovers of ${names.length} apps`,
+        freed, trashed, removed: picked.length, items: picked.map((l) => l.detail), more: 0,
+        note: hasReg ? 'Registry settings were saved first and can be put back' : undefined,
+        inTrash: trashed > 0, canUndo: hasReg, undone: false,
+      };
+      history.unshift(entry);
+      return { freed, trashed, removed: picked.length, failed: 0, skipped: [], historyId: entry.id };
+    },
+
+    async history() {
+      await wait(150, 400);
+      return clone(history);
+    },
+
+    async undoHistory(id) {
+      await wait(500, 900);
+      const entry = history.find((h) => h.id === id);
+      if (!entry || !entry.canUndo || entry.undone) return { ok: false, message: 'There is nothing to put back for this entry' };
+      entry.undone = true;
+      return { ok: true, message: 'Registry settings were put back. Files are in the Recycle Bin, where you can restore them' };
+    },
+
+    async openTrash() {
+      await wait(50, 120);
     },
 
     async protection() {
