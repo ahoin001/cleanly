@@ -4,7 +4,12 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { InstalledApp } from '../../shared/types';
+import { winEnv } from './elevate';
+import { plausibleInstallDir } from './logic/installDir';
+import { decodeUserAssistName, lastRunFromHex } from './logic/userAssist';
+import { psRows } from './ps';
 import { regQuery, type RegKey } from './startup';
+import { dirSize, isInside, samePath } from './walk';
 
 interface RunResult {
   ok: boolean;
@@ -213,6 +218,21 @@ async function listWindows(): Promise<InstalledApp[]> {
       e.app.iconPath = undefined;
     }
   });
+  // The registry size is optional and many installers leave it out: measure the install folder instead.
+  const ctx = { platform: 'win32' as const, home: os.homedir(), systemRoot: winEnv().systemRoot, programDirs: [...winEnv().programFiles, winEnv().programData] };
+  const lastRuns = await userAssistRuns();
+  await mapLimit(entries, 4, async (e) => {
+    const dir = e.app.path && plausibleInstallDir(e.app.path, ctx) ? path.resolve(e.app.path) : undefined;
+    if (dir && !e.app.size) {
+      const measured = await dirSize(dir, { maxEntries: 150_000 }).catch(() => 0);
+      if (measured > 0) e.app.size = measured;
+    }
+    if (dir) {
+      let last = 0;
+      for (const [exe, at] of lastRuns) if (at > last && isInside(dir, exe)) last = at;
+      if (last > 0) e.app.lastUsed = last;
+    }
+  });
   const apps: InstalledApp[] = [];
   for (const { app, command, displayIcon, keyPath } of entries) {
     fresh.set(app.id, { keyPath, name: app.name, publisher: app.publisher, location: app.path, command: app.canUninstall ? command : undefined, displayIcon });
@@ -221,6 +241,54 @@ async function listWindows(): Promise<InstalledApp[]> {
   // swap in one step so a lookup during a refresh never sees an empty table
   winEntries.clear();
   for (const [k, v] of fresh) winEntries.set(k, v);
+  return apps;
+}
+
+/** When each program was last started from Explorer, by full exe path. Empty when Windows keeps no record. */
+async function userAssistRuns(): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  try {
+    const keys = await regQuery('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist', true);
+    for (const key of keys) {
+      if (!/\\Count$/i.test(key.path)) continue;
+      for (const [name, v] of key.values) {
+        if (v.type !== 'REG_BINARY') continue;
+        const decoded = decodeUserAssistName(name);
+        const at = decoded ? lastRunFromHex(v.data) : null;
+        if (!decoded || !at) continue;
+        const exe = path.resolve(expandEnv(decoded));
+        if (at > (out.get(exe) ?? 0)) out.set(exe, at);
+      }
+    }
+  } catch {
+    // no record: "last used" stays empty
+  }
+  return out;
+}
+
+/** Microsoft Store apps the user installed (frameworks and Windows' own parts are left out). */
+async function listStore(): Promise<InstalledApp[]> {
+  const rows = await psRows<{ Name?: unknown; PackageFullName?: unknown; Publisher?: unknown; Version?: unknown; InstallLocation?: unknown; Display?: unknown }>(
+    "Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage -and $_.SignatureKind -eq 'Store' -and -not $_.NonRemovable } | ForEach-Object { " +
+      "$d = $null; try { $d = (Get-AppxPackageManifest $_).Package.Properties.DisplayName } catch {}; " +
+      "[pscustomobject]@{ Name=$_.Name; PackageFullName=$_.PackageFullName; Publisher=$_.Publisher; Version=\"$($_.Version)\"; InstallLocation=$_.InstallLocation; Display=$d } } | ConvertTo-Json -Compress",
+    60_000,
+  );
+  const fresh = new Map<string, StoreEntry>();
+  const apps: InstalledApp[] = [];
+  await mapLimit(rows, 4, async (r) => {
+    if (typeof r.Name !== 'string' || typeof r.PackageFullName !== 'string') return;
+    // names that were never translated ("ms-resource:AppName") fall back to the package name's last part
+    const display = typeof r.Display === 'string' && r.Display && !/^ms-resource:/i.test(r.Display) ? r.Display : r.Name.split('.').pop() || r.Name;
+    const publisher = typeof r.Publisher === 'string' ? /CN=([^,]+)/.exec(r.Publisher)?.[1] : undefined;
+    const location = typeof r.InstallLocation === 'string' && r.InstallLocation ? r.InstallLocation : undefined;
+    const id = `store:${shortHash(r.Name.toLowerCase())}`;
+    const size = location ? await dirSize(location, { maxEntries: 150_000 }).catch(() => 0) : 0;
+    fresh.set(id, { fullName: r.PackageFullName, name: display, publisher });
+    apps.push({ id, name: display, version: typeof r.Version === 'string' ? r.Version : undefined, publisher, size: size || undefined, store: true, canUninstall: true });
+  });
+  storeEntries.clear();
+  for (const [k, v] of fresh) storeEntries.set(k, v);
   return apps;
 }
 
@@ -359,13 +427,43 @@ export function isAllowedAppPath(p: string): boolean {
 
 /* ---------- Public API ---------- */
 
-export async function listApps(): Promise<InstalledApp[]> {
-  let apps: InstalledApp[] = [];
-  try {
-    if (process.platform === 'win32') apps = await listWindows();
-    else if (process.platform === 'darwin') apps = await listMac();
-  } catch {
-    apps = [];
-  }
-  return apps.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+let lastApps: InstalledApp[] | null = null;
+let listing: Promise<InstalledApp[]> | null = null;
+
+export function listApps(): Promise<InstalledApp[]> {
+  // one listing at a time: a second caller gets the same answer
+  listing ??= (async () => {
+    let apps: InstalledApp[] = [];
+    try {
+      if (process.platform === 'win32') {
+        const [classic, store] = await Promise.all([listWindows(), listStore().catch(() => [])]);
+        apps = [...classic, ...store];
+      } else if (process.platform === 'darwin') apps = await listMac();
+    } catch {
+      apps = [];
+    }
+    lastApps = apps.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    return lastApps;
+  })().finally(() => {
+    listing = null;
+  });
+  return listing;
+}
+
+/** Finds the installed app whose folder holds a path. Lists apps first when that has not happened yet. */
+export async function appFinder(): Promise<(p: string) => { id: string; name: string } | undefined> {
+  const apps = (lastApps ?? (await listApps().catch(() => []))).filter((a) => a.canUninstall && a.path && path.isAbsolute(a.path));
+  const isWin = process.platform === 'win32';
+  const ctx = isWin
+    ? { platform: 'win32' as const, home: os.homedir(), systemRoot: winEnv().systemRoot, programDirs: [...winEnv().programFiles, winEnv().programData] }
+    : { platform: process.platform === 'darwin' ? ('darwin' as const) : ('linux' as const), home: os.homedir() };
+  const dirs = apps
+    .filter((a) => !isWin || plausibleInstallDir(a.path, ctx))
+    .map((a) => ({ dir: path.resolve(a.path!), id: a.id, name: a.name }))
+    // the deepest folder wins, so a launcher does not claim the games inside it
+    .sort((a, b) => b.dir.length - a.dir.length);
+  return (p) => {
+    const hit = dirs.find((d) => samePath(d.dir, p) || isInside(d.dir, p));
+    return hit && { id: hit.id, name: hit.name };
+  };
 }

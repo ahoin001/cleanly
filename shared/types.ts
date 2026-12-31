@@ -43,6 +43,15 @@ export interface JunkCategory {
   count: number;          // number of top-level entries that would be trashed
   locations: string[];    // display paths (with ~ for home)
   safe: boolean;          // true = selected by default
+  /** the places inside this category, biggest first; each can be left out of a clean */
+  items?: JunkItem[];
+}
+
+export interface JunkItem {
+  id: string;
+  /** display path */
+  label: string;
+  size: number;
 }
 
 export interface CleanResult {
@@ -63,6 +72,11 @@ export interface SpaceNode {
   icon: IconName;
   reclaimable: number;    // bytes inside that are junk / old downloads
   children?: SpaceNode[];
+  /** plain-language advice for well-known folders */
+  note?: string;
+  advice?: 'safe' | 'review' | 'keep';
+  /** the installed app this folder belongs to */
+  app?: AppLink;
   /** on the root: the walk hit its entry limit or was cut short, so sizes are lower bounds */
   partial?: boolean;
 }
@@ -74,6 +88,8 @@ export interface LargeFile {
   modified: number;
   accessed: number;
   kind: 'video' | 'archive' | 'disk-image' | 'installer' | 'audio' | 'photo' | 'document' | 'other';
+  /** the installed app whose folder holds this file */
+  app?: AppLink;
 }
 
 export interface LargeFileScan {
@@ -112,6 +128,14 @@ export interface InstalledApp {
   /** file to take the app's real icon from (exe, ico or .app); pass it to fileIcons() */
   iconPath?: string;
   canUninstall: boolean;
+  /** a Microsoft Store app: removed by Windows itself, with no uninstaller window */
+  store?: boolean;
+}
+
+/** An installed app that owns a file or folder. */
+export interface AppLink {
+  id: string;
+  name: string;
 }
 
 export type UninstallMode = 'uninstall' | 'force' | 'reset';
@@ -263,9 +287,12 @@ export interface CleanlyApi {
   /** real icons for files, folders or apps as PNG data URLs, keyed by the requested path; unknown paths are left out */
   fileIcons(paths: string[]): Promise<Record<string, string>>;
   scanJunk(): Promise<JunkCategory[]>;
-  cleanJunk(ids: string[]): Promise<CleanResult>;
+  /** skipItems = ids of JunkItems to leave alone inside the chosen categories */
+  cleanJunk(ids: string[], skipItems?: string[]): Promise<CleanResult>;
   /** root = undefined for the home folder, or the mount of a drive from disks() */
   scanSpaces(root?: string): Promise<SpaceNode>;
+  /** measures one folder at any depth; its direct children come back without their own children */
+  scanFolder(path: string): Promise<SpaceNode>;
   /** scans the home folder plus every other fixed drive */
   scanLargeFiles(minBytes: number): Promise<LargeFileScan>;
   scanDuplicates(): Promise<DuplicateGroup[]>;

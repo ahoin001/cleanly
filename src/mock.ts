@@ -116,6 +116,25 @@ function initialJunk(): JunkCategory[] {
   ];
 }
 
+/** Splits a category's size over its locations, so the demo has places to untick. */
+function withItems(list: JunkCategory[]): JunkCategory[] {
+  return list.map((c) => {
+    if (c.locations.length < 2) return c;
+    const weights = c.locations.map((_, i) => 1 / (i + 1.3));
+    const wsum = weights.reduce((a, b) => a + b, 0);
+    return { ...c, items: c.locations.map((label, i) => ({ id: `${c.id}|${i}`, label, size: Math.round((c.size * weights[i]) / wsum) })) };
+  });
+}
+
+function findNode(node: SpaceNode, p: string): SpaceNode | null {
+  if (node.path === p && node.kind === 'folder') return node;
+  for (const c of node.children ?? []) {
+    const hit = findNode(c, p);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function initialLargeFiles(): LargeFile[] {
   const f = (dir: string, name: string, size: number, ageDays: number, accessedDays: number, kind: LargeFile['kind']): LargeFile => ({
     path: abs(dir) ? join(dir, name) : join(HOME, dir, name),
@@ -140,6 +159,8 @@ function initialLargeFiles(): LargeFile[] {
     f('Documents', 'Thesis - all drafts.pdf', 410 * MB, 800, 120, 'document'),
     f('Downloads', 'vs_community_installer_cache.zip', 2.9 * GB, 365, 365, 'archive'),
     f(join('AppData', 'Local', 'Docker', 'wsl'), 'ext4.vhdx', 9.2 * GB, 14, 1, 'disk-image'),
+    f('C:\\Program Files\\Steam\\steamapps\\common\\Old Game', 'pak01_dir.vpk', 7.4 * GB, 300, 290, 'other'),
+    f('C:\\Program Files\\Blender\\cache', 'bake-fluid-2024.bphys', 2.1 * GB, 200, 190, 'other'),
     f('D:\\Media\\Movies', 'Dune Part Two (2024) 2160p.mkv', 18.6 * GB, 240, 230, 'video'),
     f('D:\\Backups', 'phone-backup-2023-11.zip', 6.2 * GB, 700, 690, 'archive'),
     f('D:\\ISO', 'Windows Server 2022.iso', 4.9 * GB, 520, 515, 'disk-image'),
@@ -445,7 +466,7 @@ export function createMockApi(): CleanlyApi {
   const listeners = new Set<(p: ScanProgress) => void>();
   const emit = (p: ScanProgress) => listeners.forEach((cb) => cb(p));
 
-  let junk = initialJunk();
+  let junk = withItems(initialJunk());
   let large = initialLargeFiles();
   let dupes = initialDupes();
   const tree = initialSpaces();
@@ -523,6 +544,30 @@ export function createMockApi(): CleanlyApi {
       return {};
     },
 
+    async scanFolder(dir) {
+      await wait(500, 1100);
+      const name = dir.split('\\').filter(Boolean).pop() ?? dir;
+      // the demo has no disk: invent a plausible, stable breakdown
+      let seed = 0;
+      for (const ch of dir) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+      const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32);
+      const known = findNode(tree, dir) ?? findNode(treeD, dir);
+      const total = known?.size ?? Math.round((0.4 + rnd() * 4) * GB);
+      const names = ['assets', 'data', 'cache', 'logs', 'bin', 'resources', 'node_modules', 'backup.zip', 'setup.exe', 'archive.7z'];
+      const n = 4 + Math.floor(rnd() * 5);
+      const weights = Array.from({ length: n }, () => 0.2 + rnd());
+      const wsum = weights.reduce((a, b) => a + b, 0);
+      const children: SpaceNode[] = weights.map((w, i) => {
+        const nm = names[(i + (seed % 3)) % names.length];
+        const isFile = nm.includes('.');
+        const child: SpaceNode = { name: nm, path: join(dir, nm), size: Math.round((total * w) / wsum), kind: isFile ? 'file' : 'folder', icon: isFile ? 'file' : nm === 'node_modules' ? 'code' : 'folder', reclaimable: 0 };
+        if (nm === 'node_modules') Object.assign(child, { advice: 'review', note: 'Packages a JavaScript project downloaded. Safe to delete for projects you are not working on; "npm install" brings them back.' });
+        return child;
+      });
+      const app = apps.find((a) => a.path && (dir === a.path || dir.startsWith(a.path + '\\')) && a.canUninstall);
+      return { name, path: dir, size: total, kind: 'folder', icon: 'folder', reclaimable: 0, children: children.sort((a, b) => b.size - a.size), app: app && { id: app.id, name: app.name } };
+    },
+
     async scanJunk() {
       await walk(
         'junk',
@@ -532,8 +577,10 @@ export function createMockApi(): CleanlyApi {
       return clone(junk);
     },
 
-    async cleanJunk(ids) {
-      const picked = junk.filter((c) => ids.includes(c.id) && c.size > 0);
+    async cleanJunk(ids, skipItems = []) {
+      const picked = junk
+        .filter((c) => ids.includes(c.id) && c.size > 0)
+        .map((c) => ({ ...c, size: c.size - (c.items ?? []).filter((i) => skipItems.includes(i.id)).reduce((n, i) => n + i.size, 0) }));
       let freed = 0;
       let removed = 0;
       let failed = 0;
@@ -553,7 +600,12 @@ export function createMockApi(): CleanlyApi {
         removed += c.count;
       }
       emit({ task: 'clean', phase: 'Done', done: picked.length, total: picked.length });
-      junk = junk.map((c) => (ids.includes(c.id) ? { ...c, size: 0, count: 0 } : c));
+      junk = junk.map((c) => {
+        if (!ids.includes(c.id)) return c;
+        const keep = (c.items ?? []).filter((i) => skipItems.includes(i.id));
+        const size = keep.reduce((n, i) => n + i.size, 0);
+        return { ...c, size, count: keep.length, items: keep };
+      });
       used = Math.max(0, used - freed);
       const appData = tree.children?.find((c) => c.name === 'AppData');
       const downloads = tree.children?.find((c) => c.name === 'Downloads');
@@ -590,7 +642,12 @@ export function createMockApi(): CleanlyApi {
 
     async scanLargeFiles(minBytes) {
       await walk('large', [{ phase: 'Downloads' }, { phase: 'Videos' }, { phase: 'Documents' }, { phase: 'Pictures' }, { phase: 'Everything else' }, { phase: 'Drive D:', current: D }], 1800);
-      return { files: clone(large.filter((f) => f.size >= minBytes).sort((a, b) => b.size - a.size)), partial: false };
+      const owner = (p: string) => {
+        const a = apps.find((x) => x.canUninstall && x.path && p.startsWith(x.path + '\\'));
+        return a && { id: a.id, name: a.name };
+      };
+      const files = clone(large.filter((f) => f.size >= minBytes).sort((a, b) => b.size - a.size)).map((f) => ({ ...f, app: owner(f.path) }));
+      return { files, partial: false };
     },
 
     async scanDuplicates() {

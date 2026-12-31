@@ -25,7 +25,7 @@ import { cleanJunk, scanJunk } from './services/junk';
 import { scanLargeFiles } from './services/largeFiles';
 import { getProtection } from './services/protection';
 import { getSettings, setApiKey, setSettings } from './services/settings';
-import { scanSpaces } from './services/spaces';
+import { scanFolder, scanSpaces } from './services/spaces';
 import { listStartup, setStartup } from './services/startup';
 import { createTipCheckout, getTipsProfile } from './services/tips';
 import { trashPaths } from './services/trash';
@@ -110,8 +110,9 @@ const handlers: Handlers = {
   disks: () => listDisks(),
   fileIcons: (paths) => getFileIcons(paths),
   scanJunk: () => withTask('junk', (signal) => scanJunk(progress, signal)),
-  cleanJunk: (ids) => cleanJunk(ids, progress),
+  cleanJunk: (ids, skip) => cleanJunk(ids, progress, skip),
   scanSpaces: (root) => withTask('spaces', (signal) => scanSpaces(progress, root, signal)),
+  scanFolder: (dir) => withTask('spaces', (signal) => scanFolder(dir, progress, signal)),
   scanLargeFiles: (minBytes) => withTask('large', (signal) => scanLargeFiles(minBytes, progress, signal)),
   scanDuplicates: () => withTask('dupes', (signal) => scanDuplicates(progress, signal)),
   trashPaths: (paths) => trashPaths(paths),

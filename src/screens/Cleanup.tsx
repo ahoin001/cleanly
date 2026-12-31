@@ -14,6 +14,9 @@ export default function Cleanup() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [done, setDone] = useState(false);
+  // places inside a category the user chose to leave alone, and which categories are opened up
+  const [skip, setSkip] = useState<Set<string>>(new Set());
+  const [opened, setOpened] = useState<Set<string>>(new Set());
 
   // scan once on arrival; a failed scan leaves the retry button below instead of looping
   const asked = useRef(false);
@@ -27,11 +30,13 @@ export default function Cleanup() {
   useEffect(() => {
     setSelected(new Set((junk ?? []).filter((c) => c.safe && c.size > 0).map((c) => c.id)));
     setConfirming(false);
+    setSkip(new Set());
   }, [junk]);
 
   const items = useMemo(() => [...(junk ?? [])].sort((a, b) => Number(b.safe) - Number(a.safe) || b.size - a.size), [junk]);
-  const chosen = items.filter((c) => selected.has(c.id) && c.size > 0);
-  const total = sum(chosen.map((c) => c.size));
+  const sizeOf = (c: JunkCategory) => Math.max(0, c.size - sum((c.items ?? []).filter((i) => skip.has(i.id)).map((i) => i.size)));
+  const chosen = items.filter((c) => selected.has(c.id) && sizeOf(c) > 0);
+  const total = sum(chosen.map(sizeOf));
   const files = sum(chosen.map((c) => c.count));
   const hasPermanent = chosen.some(isPermanent);
   const cleanable = items.filter((c) => c.size > 0);
@@ -50,12 +55,19 @@ export default function Cleanup() {
     });
   };
 
+  const flip = (set: Set<string>, id: string) => {
+    const n = new Set(set);
+    if (n.has(id)) n.delete(id);
+    else n.add(id);
+    return n;
+  };
+
   const toggleAll = () => setSelected(allOn ? new Set() : new Set(cleanable.map((c) => c.id)));
 
   const run = async () => {
     setConfirming(false);
     const ids = chosen.map((c) => c.id);
-    const result = await cleanJunk(ids);
+    const result = await cleanJunk(ids, [...skip]);
     if (!result) return;
     setDone(true);
     const extra = result.skipped.length
@@ -137,8 +149,12 @@ export default function Cleanup() {
                 const empty = c.size <= 0;
                 const on = selected.has(c.id) && !empty;
                 const perm = isPermanent(c);
+                const places = c.items && c.items.length > 1 && !empty ? c.items : null;
+                const isOpen = !!places && opened.has(c.id);
+                const kept = places ? places.filter((i) => skip.has(i.id)).length : 0;
                 return (
-                  <label key={c.id} className={`row${on ? ' on' : ''}${empty ? ' off' : ''}`}>
+                  <div key={c.id} className="fx-cat">
+                  <label className={`row${on ? ' on' : ''}${empty ? ' off' : ''}`}>
                     <input type="checkbox" className="check" checked={on} disabled={empty || cleaning} onChange={() => toggle(c.id)} aria-label={c.name} />
                     <span className={`chip-ico${perm ? ' warm' : c.safe ? '' : ' mute'}`}>
                       <Icon name={c.icon} />
@@ -159,8 +175,44 @@ export default function Cleanup() {
                       )}
                       {!empty && <span className={`tag ${c.safe ? 'safe' : 'review'}`}>{c.safe ? 'Safe' : 'Review'}</span>}
                     </div>
-                    <span className="size">{empty ? 'Clean' : formatBytes(c.size)}</span>
+                    {places && (
+                      <button
+                        type="button"
+                        className="btn small ghost fx-places"
+                        aria-expanded={isOpen}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setOpened((o) => flip(o, c.id));
+                        }}
+                      >
+                        {kept > 0 ? `${places.length - kept} of ${places.length} places` : `${places.length} places`}
+                        <Icon name="arrow" style={{ transform: isOpen ? 'rotate(-90deg)' : 'rotate(90deg)' }} />
+                      </button>
+                    )}
+                    <span className="size">{empty ? 'Clean' : formatBytes(sizeOf(c))}</span>
                   </label>
+                  {isOpen && places && (
+                    <div className="fx-items">
+                      {places.map((i) => (
+                        <label key={i.id} className="fx-item">
+                          <input
+                            type="checkbox"
+                            className="check"
+                            checked={!skip.has(i.id)}
+                            disabled={cleaning}
+                            onChange={() => {
+                              setDone(false);
+                              setSkip((k) => flip(k, i.id));
+                            }}
+                          />
+                          <span className="mono" title={i.label}>{shortPath(i.label, home)}</span>
+                          <span className="size">{formatBytes(i.size)}</span>
+                        </label>
+                      ))}
+                      {c.count > places.length && c.items && c.items.length >= 400 && <div className="fx-item muted">Only the 400 biggest places are listed.</div>}
+                    </div>
+                  )}
+                  </div>
                 );
               })}
             </div>

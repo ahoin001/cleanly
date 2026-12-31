@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import type { LargeFile, LargeFileScan, ScanProgress } from '../../shared/types';
+import { appFinder } from './apps';
 import { localOnly } from './cloud';
 import { exclusionList, isExcluded } from './exclusions';
 import { dataDriveMounts, listDisks } from './disk';
@@ -138,6 +139,8 @@ export async function scanLargeFiles(minBytes: unknown, progress: Progress, sign
   trim();
   // Second opinion from Windows itself; when it cannot say, the block count above already did the filtering.
   found = (await localOnly(found)) ?? found;
+  const owner = await appFinder();
+  for (const f of found) f.app = owner(f.path);
   progress({ task: 'large', phase: 'Done', done: found.length, total: found.length });
   return { files: found, partial };
 }

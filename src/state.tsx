@@ -62,7 +62,7 @@ interface Store {
   smartScan: () => Promise<void>;
   /** (re)measures a root; no argument = the home folder */
   scanSpaces: (root?: string) => Promise<void>;
-  cleanJunk: (ids: string[]) => Promise<CleanResult | null>;
+  cleanJunk: (ids: string[], skipItems?: string[]) => Promise<CleanResult | null>;
   /** reloads the system disk and the drive list */
   refreshDisk: () => Promise<void>;
   updateSettings: (patch: Partial<Omit<Settings, 'hasClaudeKey' | 'hasOpenAiKey'>>) => Promise<void>;
@@ -174,11 +174,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [refreshDisk, scanSpaces, toast]);
 
   const cleanJunk = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], skipItems?: string[]) => {
       if (!ids.length) return null;
       setCleaning(true);
       try {
-        const result = await api.cleanJunk(ids);
+        const result = await api.cleanJunk(ids, skipItems);
         setLastClean(result);
         setCleanPulse((n) => n + 1);
         setLastCleanAt(Date.now());

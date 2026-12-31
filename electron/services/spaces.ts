@@ -3,7 +3,10 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { DiskInfo, IconName, ScanProgress, SpaceNode } from '../../shared/types';
+import { appFinder } from './apps';
 import { getDisk, listDisks, sameMount } from './disk';
+import { CACHE_SEGMENT } from './logic/cacheNames';
+import { describePath } from './logic/folderKnowledge';
 import { DAY_MS, displayPath, isInside, knownFolders, samePath, walk } from './walk';
 
 type Progress = (p: ScanProgress) => void;
@@ -13,13 +16,9 @@ const isMac = process.platform === 'darwin';
 const sys32 = (...p: string[]) => path.join(process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows', 'System32', ...p);
 
 const MAX_ENTRIES = 2_000_000;
-const MAX_CHILDREN = 12;
+const MAX_CHILDREN = 200;
 const LOOSE_FILE_MIN = 256 * 1024 * 1024;
 const OLD_MS = 90 * DAY_MS;
-// Path segments that mark regenerable data inside AppData / Library (approximate on purpose).
-const CACHE_SEGMENT =
-  /(^|[\\/])(cache|caches|code cache|gpucache|cache_data|cache2|cachestorage|scriptcache|shadercache|grshadercache|temp|tmp|crashdumps|logs|npm-cache|deriveddata)([\\/]|$)/i;
-
 const CODE_NAMES = /^(source|src|dev|develop|development|projects?|code|repos?|git|github|workspace|workspaces)$/i;
 const GAME_NAMES = /^(games?|xboxgames|steam|steamlibrary|epic games|gog games|riot games|ea games|ubisoft)$/i;
 
@@ -92,6 +91,21 @@ function toChildren(parent: string, buckets: Map<string, Bucket>): SpaceNode[] {
     });
   }
   return shown;
+}
+
+const platform = isWin ? ('win32' as const) : isMac ? ('darwin' as const) : ('linux' as const);
+
+/** Adds advice for well-known folders and the owning app, at every level that is already loaded. */
+function annotate(node: SpaceNode, owner: (p: string) => { id: string; name: string } | undefined, isRoot = true): void {
+  if (!isRoot && node.icon !== 'more' && node.name !== 'Loose files') {
+    const known = describePath(node.path, { platform, home: os.homedir() });
+    if (known) {
+      node.note = known.note;
+      node.advice = known.advice;
+    }
+    if (node.kind !== 'other') node.app = owner(node.path);
+  }
+  for (const c of node.children ?? []) annotate(c, owner, false);
 }
 
 const sum = (nodes: SpaceNode[], key: 'size' | 'reclaimable') => nodes.reduce((s, n) => s + n[key], 0);
@@ -374,11 +388,48 @@ async function scanDrive(scan: Scan, disk: DiskInfo): Promise<SpaceNode> {
 /** Breaks down the home folder (root undefined) or a whole fixed drive by size, two levels deep. */
 export async function scanSpaces(progress: Progress, root?: unknown, signal?: AbortSignal): Promise<SpaceNode> {
   const scan = new Scan(progress, signal);
-  if (root === undefined || root === null) return scanHome(scan);
-  if (typeof root !== 'string' || root.length === 0 || root.length > 260 || root.includes('\0')) {
-    throw new Error('That drive is not available');
+  let tree: SpaceNode;
+  if (root === undefined || root === null) tree = await scanHome(scan);
+  else {
+    if (typeof root !== 'string' || root.length === 0 || root.length > 260 || root.includes('\0')) {
+      throw new Error('That drive is not available');
+    }
+    const disk = (await listDisks()).find((d) => sameMount(d.mount, root));
+    if (!disk) throw new Error('That drive is not available');
+    tree = await scanDrive(scan, disk);
   }
-  const disk = (await listDisks()).find((d) => sameMount(d.mount, root));
-  if (!disk) throw new Error('That drive is not available');
-  return scanDrive(scan, disk);
+  annotate(tree, await appFinder());
+  return tree;
+}
+
+/** Measures one folder, anywhere on a local drive. Read-only: nothing here can change a file. */
+export async function scanFolder(dir: unknown, progress: Progress, signal?: AbortSignal): Promise<SpaceNode> {
+  if (typeof dir !== 'string' || dir.length === 0 || dir.length > 4096 || dir.includes('\0') || !path.isAbsolute(dir)) {
+    throw new Error('That folder is not available');
+  }
+  // drive-letter and POSIX paths only: no network shares or device paths
+  if (isWin && !/^[a-zA-Z]:[\\/]/.test(dir)) throw new Error('That folder is not available');
+  const abs = path.resolve(dir);
+  try {
+    const st = await fsp.lstat(abs);
+    if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('not a folder');
+  } catch {
+    throw new Error('That folder is not available');
+  }
+  const scan = new Scan(progress, signal);
+  scan.total = 1;
+  const name = path.basename(abs) || abs;
+  const node = (await measure(scan, abs, { label: name, icon: iconFor(name, true, abs) })) ?? {
+    name,
+    path: abs,
+    size: 0,
+    kind: 'folder' as const,
+    icon: 'folder' as const,
+    reclaimable: 0,
+    children: [],
+  };
+  node.partial = scan.partial;
+  annotate(node, await appFinder());
+  scan.step('Done');
+  return node;
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { InstalledApp, Leftover, RemovalResult, ScanProgress, UninstallMode, UninstallOutcome, UninstallPlan } from '../../shared/types';
+import type { AppLink, Leftover, RemovalResult, ScanProgress, UninstallMode, UninstallOutcome, UninstallPlan } from '../../shared/types';
 import { api } from '../api';
 import { formatBytes, sum } from '../lib/format';
 import { Icon } from './Icon';
@@ -33,7 +33,7 @@ const GROUPS: { key: Leftover['confidence']; title: string; sub: string }[] = [
 
 const message = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
-export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: InstalledApp[]; mode: UninstallMode; onClose: (changed: boolean) => void }) {
+export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLink[]; mode: UninstallMode; onClose: (changed: boolean) => void }) {
   const [mode, setMode] = useState(firstMode);
   const [step, setStep] = useState<Step>('prepare');
   const [plans, setPlans] = useState<UninstallPlan[]>([]);
