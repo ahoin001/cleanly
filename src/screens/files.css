@@ -333,3 +333,5 @@
 @media (prefers-reduced-motion: reduce) { .fx-actions { animation: none; } }
 
 .fx-chip .ic { width: 13px; height: 13px; }
+
+.fx-nocheck { width: 20px; flex: none; }

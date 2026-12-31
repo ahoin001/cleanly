@@ -14,10 +14,11 @@ import type { ElevatedOp } from './logic/elevated';
 import { plausibleInstallDir, type DirContext } from './logic/installDir';
 import { CONFIDENCE_RANK, scoreLeftover, type AppIdentity, type AppRef, type Candidate } from './logic/leftovers';
 import { publisherTokens, squash } from './logic/names';
+import { orphanVerdict, type OrphanBase } from './logic/orphans';
 import { ps, psLiteral, psRows, run, sys32 } from './ps';
 import { regQuery } from './startup';
 import { trashPaths } from './trash';
-import { dirSize, displayPath, isInside, localAppData, mapLimit, roamingAppData, samePath } from './walk';
+import { dirSize, displayPath, isInside, localAppData, mapLimit, roamingAppData, samePath, walk } from './walk';
 
 type Progress = (p: ScanProgress) => void;
 
@@ -690,7 +691,7 @@ export async function removeLeftovers(ids: unknown, progress: Progress): Promise
   const names = [...new Set(done.map((f) => f.leftover.appName))];
   result.historyId = await addHistory({
     kind: 'leftovers',
-    title: names.length === 1 ? `Leftovers of ${names[0]}` : `Leftovers of ${names.length} apps`,
+    title: names.length === 1 ? (names[0] === 'No installed app' ? 'Folders of removed apps' : `Leftovers of ${names[0]}`) : `Leftovers of ${names.length} apps`,
     freed: result.freed,
     trashed: result.trashed,
     removed: result.removed,
@@ -734,4 +735,85 @@ export async function openTrash(): Promise<void> {
   if (isWin) await shell.openPath('shell:RecycleBinFolder');
   else if (isMac) await run('/usr/bin/open', [path.join(home(), '.Trash')], 8000);
   else await shell.openPath(path.join(home(), '.local', 'share', 'Trash', 'files'));
+}
+
+/* ---------- leftovers of apps that are already gone ---------- */
+
+const MAC_BUNDLE_NAME = /^(com|org|io|net|co|dev|app|me|us|de|uk)\.[A-Za-z0-9-]+\.[A-Za-z0-9._-]+$/;
+
+/** Folders no installed app claims and nothing has touched for months. Nothing here is ever ticked for the user. */
+export async function scanOrphans(progress: Progress, signal?: AbortSignal): Promise<Leftover[]> {
+  found = new Map();
+  if (!isWin && !isMac) return [];
+  progress({ task: 'leftovers', phase: 'Listing installed apps', done: 0, total: 0 });
+  const [installed, never] = await Promise.all([listApps(), exclusionList()]);
+  const refs: AppRef[] = installed.map((a) => ({ name: a.name, publisher: a.publisher, installDir: a.path, bundleId: macEntry(a.id)?.bundleId }));
+
+  const bases: { dir: string; base: OrphanBase }[] = [];
+  if (isWin) {
+    const b = winBases();
+    for (const dir of b.user.slice(0, 3)) bases.push({ dir, base: 'user' });
+    const env = winEnv();
+    bases.push({ dir: env.programData, base: 'shared' });
+    for (const dir of env.programFiles) bases.push({ dir, base: 'programs' });
+  } else {
+    for (const d of ['Application Support', 'Saved Application State', 'Containers']) bases.push({ dir: path.join(home(), 'Library', d), base: 'user' });
+  }
+
+  const candidates: { name: string; full: string; base: OrphanBase }[] = [];
+  for (const b of bases) {
+    for (const name of await realDirs(b.dir)) {
+      // macOS keeps many of its own folders here under plain names; only bundle-style names are judged
+      if (isMac && !MAC_BUNDLE_NAME.test(name.replace(/\.savedState$/i, ''))) continue;
+      const full = path.join(b.dir, name);
+      if (isExcluded(full, never) || holdsExcluded(full, never)) continue;
+      candidates.push({ name: isMac ? name.replace(/\.savedState$/i, '') : name, full, base: b.base });
+    }
+  }
+
+  const out: Found[] = [];
+  let done = 0;
+  await mapLimit(candidates, 4, async (c) => {
+    if (signal?.aborted) return;
+    progress({ task: 'leftovers', phase: 'Looking for abandoned folders', done: ++done, total: candidates.length, current: displayPath(c.full) });
+    // cheap check first: most folders belong to something installed
+    if (!orphanVerdict({ name: c.name, path: c.full, base: c.base, newestMs: 1 }, refs, Number.MAX_SAFE_INTEGER)) return;
+    let newest = 0;
+    let size = 0;
+    const stats = await walk(c.full, {
+      signal,
+      maxEntries: 60_000,
+      onFile: (f) => {
+        size += f.onDisk;
+        newest = Math.max(newest, f.mtimeMs, f.birthtimeMs || 0);
+      },
+    });
+    // a folder too big to check fully, or with nothing readable in it, is left alone
+    if (stats.truncated || stats.aborted || size < 1024 * 1024) return;
+    const verdict = orphanVerdict({ name: c.name, path: c.full, base: c.base, newestMs: newest }, refs);
+    if (!verdict) return;
+    const admin = needsAdmin(c.full);
+    out.push({
+      path: c.full,
+      kind: 'folder',
+      leftover: {
+        id: `lf:${sha(`orphan|${c.full.toLowerCase()}`)}`,
+        appId: 'orphan',
+        appName: 'No installed app',
+        kind: 'folder',
+        label: path.basename(c.full),
+        detail: displayPath(c.full),
+        size,
+        confidence: verdict.confidence,
+        reason: verdict.reason,
+        needsAdmin: admin,
+        permanent: admin,
+      },
+    });
+  });
+  stopIfCancelled(signal);
+  out.sort((a, b) => CONFIDENCE_RANK[a.leftover.confidence] - CONFIDENCE_RANK[b.leftover.confidence] || b.leftover.size - a.leftover.size);
+  for (const f of out.slice(0, 300)) found.set(f.leftover.id, f);
+  progress({ task: 'leftovers', phase: 'Done', done: candidates.length, total: candidates.length });
+  return out.slice(0, 300).map((f) => f.leftover);
 }

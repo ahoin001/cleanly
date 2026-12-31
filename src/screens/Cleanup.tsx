@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { JunkCategory } from '../../shared/types';
+import type { JunkCategory, SystemTask } from '../../shared/types';
+import { api } from '../api';
 import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
 import { CleanButton, Empty, Progress, ScreenHead } from '../components/ui';
@@ -10,7 +11,10 @@ import './files.css';
 const isPermanent = (c: JunkCategory) => /recycle|trash/i.test(`${c.id} ${c.name}`);
 
 export default function Cleanup() {
-  const { junk, scanning, smartScan, progress, cleaning, cleanJunk, system, settings, toast } = useStore();
+  const { junk, scanning, smartScan, progress, cleaning, cleanJunk, system, settings, toast, refreshDisk } = useStore();
+  const [sysTasks, setSysTasks] = useState<SystemTask[]>([]);
+  const [sysPicked, setSysPicked] = useState<Set<string>>(new Set());
+  const [sysBusy, setSysBusy] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [done, setDone] = useState(false);
@@ -44,6 +48,35 @@ export default function Cleanup() {
   const home = system?.homeDir;
   const scanProg = progress?.task === 'junk' ? progress : null;
   const cleanProg = progress?.task === 'clean' ? progress : null;
+
+  // re-read whenever a scan finishes
+  useEffect(() => {
+    if (!junk || system?.platform !== 'win32') return;
+    let live = true;
+    api.systemTasks().then(
+      (t) => live && setSysTasks(t),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [junk, system]);
+
+  const runSystem = async () => {
+    setSysBusy(true);
+    try {
+      const res = await api.runSystemTasks([...sysPicked]);
+      setSysPicked(new Set());
+      if (res.removed > 0) toast(`Windows cleanup finished${res.freed > 0 ? ` · ${formatBytes(res.freed)} freed` : ''}${res.failed ? ` · ${res.skipped[0] ?? `${res.failed} did not finish`}` : ''}`);
+      else toast(res.skipped[0] ?? 'Nothing was cleaned', 'err');
+      setSysTasks(await api.systemTasks());
+      void refreshDisk();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Windows cleanup failed', 'err');
+    } finally {
+      setSysBusy(false);
+    }
+  };
 
   const toggle = (id: string) => {
     setDone(false);
@@ -217,6 +250,61 @@ export default function Cleanup() {
               })}
             </div>
           )}
+        </section>
+      )}
+
+      {junk && sysTasks.length > 0 && (
+        <section className="card-w fx-panel rise" style={{ animationDelay: '0.1s' }}>
+          <div className="fx-panel-head">
+            <h2>Windows itself</h2>
+            <span className="fx-count">Needs administrator permission. Windows asks once.</span>
+            <span className="grow" />
+            <button type="button" className="btn small primary" disabled={sysPicked.size === 0 || sysBusy || cleaning} onClick={() => void runSystem()}>
+              {sysBusy ? <span className="spinner on-ink" /> : <Icon name="shield" />}
+              {sysBusy ? 'Working' : 'Clean as administrator'}
+            </button>
+          </div>
+          <div className="list fx-list">
+            {sysTasks.map((t) => {
+              const on = sysPicked.has(t.id);
+              return (
+                <label key={t.id} className={`row${on ? ' on' : ''}`}>
+                  {t.action === 'admin' ? (
+                    <input type="checkbox" className="check" checked={on} disabled={sysBusy} onChange={() => setSysPicked((p) => flip(p, t.id))} aria-label={t.name} />
+                  ) : (
+                    <span className="fx-nocheck" />
+                  )}
+                  <span className="chip-ico mute">
+                    <Icon name={t.action === 'admin' ? 'gear' : 'chip'} />
+                  </span>
+                  <div className="grow">
+                    <div className="title">{t.name}</div>
+                    <div className="fx-desc">{t.description}</div>
+                  </div>
+                  <div className="tags">
+                    {t.action === 'admin' ? (
+                      <span className="tag keep">
+                        <Icon name="warning" />
+                        Permanent
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          void api.openStorageSettings();
+                        }}
+                      >
+                        Open Windows settings
+                      </button>
+                    )}
+                  </div>
+                  <span className="size">{t.size === null ? 'Unknown' : formatBytes(t.size)}</span>
+                </label>
+              );
+            })}
+          </div>
         </section>
       )}
 

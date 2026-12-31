@@ -18,7 +18,8 @@ import { cancelTask, withTask } from './services/cancel';
 import { getDisk, listDisks } from './services/disk';
 import { getFileIcons } from './services/icons';
 import { listHistory } from './services/history';
-import { closeApp, openTrash, removeLeftovers, runUninstaller, scanLeftovers, undoHistory, uninstallPlan } from './services/uninstall';
+import { openStorageSettings, runSystemTasks, systemTasks } from './services/systemCleanup';
+import { closeApp, openTrash, removeLeftovers, runUninstaller, scanLeftovers, scanOrphans, undoHistory, uninstallPlan } from './services/uninstall';
 import { scanDuplicates } from './services/duplicates';
 import { sendFeedback } from './services/feedback';
 import { cleanJunk, scanJunk } from './services/junk';
@@ -127,6 +128,10 @@ const handlers: Handlers = {
   runUninstaller: (id) => runUninstaller(id, progress),
   scanLeftovers: (ids, mode) => withTask('leftovers', (signal) => scanLeftovers(ids, mode, progress, signal)),
   removeLeftovers: (ids) => removeLeftovers(ids, progress),
+  scanOrphans: () => withTask('leftovers', (signal) => scanOrphans(progress, signal)),
+  systemTasks: () => systemTasks(),
+  runSystemTasks: (ids) => runSystemTasks(ids, progress),
+  openStorageSettings: () => openStorageSettings(),
   history: () => listHistory(),
   undoHistory: (id) => undoHistory(id),
   openTrash: () => openTrash(),

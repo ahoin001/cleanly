@@ -213,16 +213,6 @@ function winDefs(): Def[] {
         ]),
     },
     {
-      id: 'win-update',
-      name: 'Windows Update downloads',
-      description: 'Update installers Windows already used. Removing them needs admin rights.',
-      icon: 'history',
-      safe: false,
-      kind: 'cache',
-      adminNote: 'Windows Update files need admin rights, so they were skipped',
-      roots: () => dirs([path.join(winDir, 'SoftwareDistribution', 'Download')]),
-    },
-    {
       id: 'dev-cache',
       name: 'Developer caches',
       description: 'npm, pip, Yarn, pnpm, Gradle, NuGet, Cargo and Go caches. The next install downloads packages again.',

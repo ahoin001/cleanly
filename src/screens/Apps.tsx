@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { InstalledApp, UninstallMode } from '../../shared/types';
 import { api } from '../api';
 import { Icon } from '../components/Icon';
-import { UninstallFlow } from '../components/UninstallFlow';
+import { UninstallFlow, type FlowMode } from '../components/UninstallFlow';
 import { Empty, ScreenHead, Segmented } from '../components/ui';
 import { formatBytes, sum, timeAgo } from '../lib/format';
 import { useFileIcons } from '../lib/useFileIcons';
@@ -57,7 +57,7 @@ export default function Apps() {
   const [failed, setFailed] = useState(false);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<Sort>('size');
-  const [flow, setFlow] = useState<{ apps: InstalledApp[]; mode: UninstallMode } | null>(null);
+  const [flow, setFlow] = useState<{ apps: InstalledApp[]; mode: FlowMode } | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
   const [marked, setMarked] = useState<Set<string>>(new Set());
 
@@ -161,6 +161,10 @@ export default function Apps() {
             { value: 'used', label: 'Last used' },
           ]}
         />
+        <button type="button" className="btn small" title="Find folders left by apps that are no longer installed" onClick={() => setFlow({ apps: [], mode: 'orphans' })}>
+          <Icon name="search" />
+          Find leftovers
+        </button>
         {markedApps.length > 0 && (
           <button type="button" className="btn small primary" onClick={() => open(markedApps, 'uninstall')}>
             <Icon name="trash" />
@@ -211,7 +215,7 @@ export default function Apps() {
                   <div className="grow">
                     <div className="title">{app.name}</div>
                     <div className="sub">
-                      {[app.publisher, app.version && `v${app.version}`].filter(Boolean).join(' · ') || 'Unknown publisher'}
+                      {[app.publisher, app.version && `v${app.version}`, app.store && 'Microsoft Store'].filter(Boolean).join(' · ') || 'Unknown publisher'}
                     </div>
                   </div>
                   <div className="sy-meta">
@@ -225,6 +229,7 @@ export default function Apps() {
                           <Icon name="trash" />
                           Uninstall
                         </button>
+                        {!app.store && (
                         <span className="sy-menu-wrap">
                           <button
                             type="button"
@@ -248,6 +253,7 @@ export default function Apps() {
                             </span>
                           )}
                         </span>
+                        )}
                       </>
                     ) : (
                       <span className="sy-lock" title="This app is part of the system or managed elsewhere">

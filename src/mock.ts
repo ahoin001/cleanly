@@ -11,6 +11,7 @@ import type {
   JunkCategory,
   LargeFile,
   Leftover,
+  SystemTask,
   ProtectionStatus,
   ScanProgress,
   Settings,
@@ -484,6 +485,13 @@ export function createMockApi(): CleanlyApi {
   const closed = new Set<string>();
   let leftovers: Leftover[] = [];
   const history: HistoryEntry[] = [];
+  let sysTasks: SystemTask[] = [
+    { id: 'update-downloads', name: 'Windows Update downloads', description: 'Update installers Windows has already used. Windows downloads again anything it still needs.', size: 3.1 * GB, action: 'admin' },
+    { id: 'delivery-cache', name: 'Delivery Optimization cache', description: 'Copies of updates kept to share with other PCs. Windows manages this cache itself; clearing it is safe.', size: null, action: 'admin' },
+    { id: 'component-store', name: 'Old Windows components', description: 'Asks Windows to remove replaced versions of its own components. It can take several minutes, and updates already installed can no longer be rolled back.', size: null, action: 'admin' },
+    { id: 'windows-old', name: 'Previous Windows installation', description: 'The Windows.old folder left by an upgrade. Windows removes it safely from its own Storage settings.', size: 21.4 * GB, action: 'settings' },
+    { id: 'hibernation', name: 'Hibernation file', description: 'hiberfil.sys holds memory for hibernation and fast startup. Turning hibernation off in Windows removes it.', size: 12.7 * GB, action: 'settings' },
+  ];
   let settings = initialSettings();
   const total = 512 * GB;
   let used = 389 * GB;
@@ -806,6 +814,46 @@ export function createMockApi(): CleanlyApi {
       };
       history.unshift(entry);
       return { freed, trashed, removed: picked.length, failed: 0, skipped: [], historyId: entry.id };
+    },
+
+    async scanOrphans() {
+      await walk('leftovers', [{ phase: 'Listing installed apps' }, { phase: 'Looking for abandoned folders' }], 1500);
+      const O = (label: string, detail: string, mb: number, confidence: Leftover['confidence'], months: number, admin = false): Leftover => ({
+        id: `lf:orphan:${label}`, appId: 'orphan', appName: 'No installed app', kind: 'folder', label, detail, size: mb * MB, confidence,
+        reason: admin ? `No installed app uses this folder, and nothing inside has changed for ${months} months` : `No installed app has this name, and nothing inside has changed for ${months} months`,
+        needsAdmin: admin, permanent: admin,
+      });
+      leftovers = [
+        O('PhotoScape X', 'C:\\Program Files\\PhotoScape X', 412, 'medium', 19, true),
+        O('Camtasia 2021', '~/AppData/Roaming/Camtasia 2021', 1320, 'low', 26),
+        O('Origin', '~/AppData/Local/Origin', 640, 'low', 31),
+        O('TeamViewer', '~/AppData/Roaming/TeamViewer', 38, 'low', 14),
+      ];
+      return clone(leftovers);
+    },
+
+    async systemTasks() {
+      await wait(300, 700);
+      return clone(sysTasks);
+    },
+
+    async runSystemTasks(ids) {
+      await wait(1500, 2400);
+      const picked = sysTasks.filter((t) => ids.includes(t.id) && t.action === 'admin');
+      const freed = picked.reduce((n, t) => n + (t.size ?? 1.1 * GB), 0);
+      sysTasks = sysTasks.filter((t) => !picked.includes(t));
+      used = Math.max(0, used - freed);
+      if (picked.length === 0) return { freed: 0, trashed: 0, removed: 0, failed: 0, skipped: [], historyId: null };
+      const entry: HistoryEntry = {
+        id: `h${history.length + 1}-${Date.now()}`, at: Date.now(), kind: 'system', title: 'Windows cleanup', freed, trashed: 0, removed: picked.length,
+        items: picked.map((t) => t.name), more: 0, inTrash: false, canUndo: false, undone: false,
+      };
+      history.unshift(entry);
+      return { freed, trashed: 0, removed: picked.length, failed: 0, skipped: [], historyId: entry.id };
+    },
+
+    async openStorageSettings() {
+      await wait(50, 120);
     },
 
     async history() {

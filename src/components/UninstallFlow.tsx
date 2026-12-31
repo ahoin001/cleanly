@@ -5,9 +5,10 @@ import { formatBytes, sum } from '../lib/format';
 import { Icon } from './Icon';
 import './uninstall.css';
 
+export type FlowMode = UninstallMode | 'orphans';
 type Step = 'prepare' | 'confirm' | 'working' | 'stuck' | 'review' | 'removing' | 'done' | 'error';
 
-const COPY: Record<UninstallMode, { title: (n: string) => string; lead: string; go: string }> = {
+const COPY: Record<FlowMode, { title: (n: string) => string; lead: string; go: string }> = {
   uninstall: {
     title: (n) => `Uninstall ${n}`,
     lead: "Cleanly runs the app's own uninstaller, waits for it to finish, then shows you what it left behind.",
@@ -23,6 +24,11 @@ const COPY: Record<UninstallMode, { title: (n: string) => string; lead: string; 
     lead: 'Keeps the app installed and removes its settings and saved data, so it starts like new. You may need to sign in again.',
     go: 'Find its data',
   },
+  orphans: {
+    title: () => 'Folders of removed apps',
+    lead: '',
+    go: '',
+  },
 };
 
 const GROUPS: { key: Leftover['confidence']; title: string; sub: string }[] = [
@@ -33,7 +39,7 @@ const GROUPS: { key: Leftover['confidence']; title: string; sub: string }[] = [
 
 const message = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
-export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLink[]; mode: UninstallMode; onClose: (changed: boolean) => void }) {
+export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLink[]; mode: FlowMode; onClose: (changed: boolean) => void }) {
   const [mode, setMode] = useState(firstMode);
   const [step, setStep] = useState<Step>('prepare');
   const [plans, setPlans] = useState<UninstallPlan[]>([]);
@@ -41,7 +47,7 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
   const [outcomes, setOutcomes] = useState<Record<string, UninstallOutcome>>({});
   const [found, setFound] = useState<Leftover[]>([]);
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [showLow, setShowLow] = useState(false);
+  const [showLow, setShowLow] = useState(firstMode === 'orphans');
   const [result, setResult] = useState<RemovalResult | null>(null);
   const [error, setError] = useState('');
   const [closing, setClosing] = useState(false);
@@ -76,6 +82,27 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
   }, [apps]);
 
   useEffect(() => {
+    if (firstMode !== 'orphans') return;
+    setStep('working');
+    setPhase('Looking for abandoned folders');
+    api.scanOrphans().then(
+      (list) => {
+        if (!alive.current) return;
+        setFound(list);
+        setStep('review');
+      },
+      (e) => {
+        if (message(e, '') === 'Scan cancelled') {
+          if (alive.current) onClose(false);
+        } else fail(e, 'Could not look for abandoned folders');
+      },
+    );
+    // runs once, when the dialog opens
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (firstMode === 'orphans') return;
     let live = true;
     loadPlans().then(
       (list) => {
@@ -88,7 +115,7 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
     return () => {
       live = false;
     };
-  }, [loadPlans, fail]);
+  }, [loadPlans, fail, firstMode]);
 
   useEffect(() => {
     box.current?.focus();
@@ -96,6 +123,7 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
 
   const scan = useCallback(
     async (ids: string[], m: UninstallMode) => {
+      setMode(m);
       setStep('working');
       setPhase('Looking for what was left behind');
       try {
@@ -114,6 +142,7 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
   );
 
   const start = async () => {
+    if (mode === 'orphans') return;
     if (mode !== 'uninstall') return scan(apps.map((a) => a.id), mode);
     setStep('working');
     const res: Record<string, UninstallOutcome> = {};
@@ -253,7 +282,7 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
                 Cancel
               </button>
               {mode === 'uninstall' && missing.length === plans.length ? (
-                <button type="button" className="btn primary" onClick={() => { setMode('force'); void scan(apps.map((a) => a.id), 'force'); }}>
+                <button type="button" className="btn primary" onClick={() => { void scan(apps.map((a) => a.id), 'force'); }}>
                   Remove by force
                 </button>
               ) : (
@@ -296,7 +325,7 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
                 Close
               </button>
               {stuckLeft.some((p) => outcomes[p.id].status === 'missing') && (
-                <button type="button" className="btn" onClick={() => { setMode('force'); void scan(plans.filter((p) => outcomes[p.id]?.status === 'removed' || outcomes[p.id]?.status === 'missing').map((p) => p.id), 'force'); }}>
+                <button type="button" className="btn" onClick={() => { void scan(plans.filter((p) => outcomes[p.id]?.status === 'removed' || outcomes[p.id]?.status === 'missing').map((p) => p.id), 'force'); }}>
                   Remove by force
                 </button>
               )}
@@ -315,13 +344,21 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
               {found.length === 0 ? (
                 <div className="un-clean">
                   <span className="un-ok"><Icon name="check" /></span>
-                  <b>{mode === 'reset' ? 'No saved data found' : 'Nothing was left behind'}</b>
-                  <span>{mode === 'reset' ? `Cleanly found no settings or data for ${name}.` : `${name} cleaned up after itself.`}</span>
+                  <b>{mode === 'reset' ? 'No saved data found' : mode === 'orphans' ? 'Nothing abandoned found' : 'Nothing was left behind'}</b>
+                  <span>
+                    {mode === 'reset'
+                      ? `Cleanly found no settings or data for ${name}.`
+                      : mode === 'orphans'
+                        ? 'Every folder Cleanly checked belongs to an installed app or was used recently.'
+                        : `${name} cleaned up after itself.`}
+                  </span>
                 </div>
               ) : (
                 <>
                   <p className="un-lead">
-                    {mode === 'reset' ? `This is what ${name} has saved.` : mode === 'force' ? `This is what belongs to ${name}.` : `${name} left these behind.`} Only ticked items are removed.
+                    {mode === 'orphans'
+                      ? 'No installed app claims these folders, and nothing in them has changed for six months or more. This is a guess from names and dates, so nothing is ticked: check each one first.'
+                      : `${mode === 'reset' ? `This is what ${name} has saved.` : mode === 'force' ? `This is what belongs to ${name}.` : `${name} left these behind.`} Only ticked items are removed.`}
                   </p>
                   {GROUPS.map((g) => {
                     const rows = visible.filter((l) => l.confidence === g.key);
@@ -329,7 +366,7 @@ export function UninstallFlow({ apps, mode: firstMode, onClose }: { apps: AppLin
                     return (
                       <section key={g.key} className="un-group">
                         <h3>
-                          {g.title} <small>{g.sub}</small>
+                          {mode === 'orphans' ? (g.key === 'medium' ? 'In Program Files' : 'In app data') : g.title} <small>{mode === 'orphans' ? 'Not ticked' : g.sub}</small>
                         </h3>
                         {rows.map((l) => (
                           <label key={l.id} className="un-row">
