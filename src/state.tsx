@@ -13,7 +13,7 @@ import { api } from './api';
 import { sum } from './lib/format';
 
 export type Screen =
-  | 'scan' | 'cleanup' | 'protection' | 'speed' | 'apps'
+  | 'scan' | 'cleanup' | 'protection' | 'speed' | 'apps' | 'history'
   | 'spaces' | 'large' | 'dupes' | 'assistant'
   | 'support' | 'feedback' | 'settings';
 

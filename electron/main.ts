@@ -14,10 +14,12 @@ import {
 } from '../shared/types';
 import { askAi } from './services/ai';
 import { listApps } from './services/apps';
-import { cancelTask, withTask } from './services/cancel';
+import { cancelTask, isRunning, withTask } from './services/cancel';
 import { getDisk, listDisks } from './services/disk';
 import { getFileIcons } from './services/icons';
-import { listHistory } from './services/history';
+import { addHistory, listHistory } from './services/history';
+import { startScheduler } from './services/scheduler';
+import { saveSnapshot, spaceGrowth } from './services/snapshots';
 import { openStorageSettings, runSystemTasks, systemTasks } from './services/systemCleanup';
 import { closeApp, openTrash, removeLeftovers, runUninstaller, scanLeftovers, scanOrphans, undoHistory, uninstallPlan } from './services/uninstall';
 import { scanDuplicates } from './services/duplicates';
@@ -111,12 +113,27 @@ const handlers: Handlers = {
   disks: () => listDisks(),
   fileIcons: (paths) => getFileIcons(paths),
   scanJunk: () => withTask('junk', (signal) => scanJunk(progress, signal)),
-  cleanJunk: (ids, skip) => cleanJunk(ids, progress, skip),
-  scanSpaces: (root) => withTask('spaces', (signal) => scanSpaces(progress, root, signal)),
+  cleanJunk: async (ids, skip) => {
+    const res = await cleanJunk(ids, progress, skip);
+    const n = Array.isArray(ids) ? ids.length : 0;
+    await addHistory({ kind: 'clean', title: `Cleanup of ${n} ${n === 1 ? 'category' : 'categories'}`, freed: res.freed, trashed: res.trashed, removed: res.removed, items: res.skipped });
+    return res;
+  },
+  scanSpaces: async (root) => {
+    const tree = await withTask('spaces', (signal) => scanSpaces(progress, root, signal));
+    await saveSnapshot(root, tree);
+    return tree;
+  },
+  spaceGrowth: (root) => spaceGrowth(root),
   scanFolder: (dir) => withTask('spaces', (signal) => scanFolder(dir, progress, signal)),
   scanLargeFiles: (minBytes) => withTask('large', (signal) => scanLargeFiles(minBytes, progress, signal)),
   scanDuplicates: () => withTask('dupes', (signal) => scanDuplicates(progress, signal)),
-  trashPaths: (paths) => trashPaths(paths),
+  trashPaths: async (paths) => {
+    const res = await trashPaths(paths);
+    const list = Array.isArray(paths) ? paths.filter((p): p is string => typeof p === 'string') : [];
+    await addHistory({ kind: 'trash', title: `${res.removed} ${res.removed === 1 ? 'item' : 'items'} moved to the Trash`, freed: 0, trashed: res.trashed, removed: res.removed, items: res.failed === 0 ? list : [] });
+    return res;
+  },
   revealPath: async (p) => {
     shell.showItemInFolder(revealablePath(p));
   },
@@ -125,7 +142,11 @@ const handlers: Handlers = {
   installedApps: () => listApps(),
   uninstallPlan: (id) => uninstallPlan(id),
   closeApp: (id) => closeApp(id),
-  runUninstaller: (id) => runUninstaller(id, progress),
+  runUninstaller: async (id) => {
+    const res = await runUninstaller(id, progress);
+    if (res.status === 'removed') await addHistory({ kind: 'uninstall', title: res.message, freed: 0, trashed: 0, removed: 1, items: [] });
+    return res;
+  },
   scanLeftovers: (ids, mode) => withTask('leftovers', (signal) => scanLeftovers(ids, mode, progress, signal)),
   removeLeftovers: (ids) => removeLeftovers(ids, progress),
   scanOrphans: () => withTask('leftovers', (signal) => scanOrphans(progress, signal)),
@@ -232,6 +253,17 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.on('updated', syncChrome);
     registerIpc();
     createWindow();
+    startScheduler(
+      () => {
+        if (!win) createWindow();
+        else {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+        }
+      },
+      () => isRunning('junk'),
+    );
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });

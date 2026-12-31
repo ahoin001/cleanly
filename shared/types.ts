@@ -81,6 +81,13 @@ export interface SpaceNode {
   partial?: boolean;
 }
 
+/** What got bigger between two maps of the same place. */
+export interface SpaceGrowth {
+  /** when the older map was made */
+  since: number;
+  items: { path: string; name: string; size: number; delta: number; isNew: boolean }[];
+}
+
 export interface LargeFile {
   path: string;
   name: string;
@@ -265,6 +272,7 @@ export interface AiContext {
   junk?: { name: string; size: number; locations: string[] }[];
   largeFiles?: { path: string; size: number; modified: number }[];
   spaces?: { name: string; size: number }[];
+  apps?: { name: string; size?: number; lastUsed?: number }[];
   disk?: { total: number; free: number };
 }
 
@@ -321,6 +329,8 @@ export interface CleanlyApi {
   /** measures one folder at any depth; its direct children come back without their own children */
   scanFolder(path: string): Promise<SpaceNode>;
   /** scans the home folder plus every other fixed drive */
+  /** what grew since an earlier map of the same place; null until there are two maps at least a day apart */
+  spaceGrowth(root?: string): Promise<SpaceGrowth | null>;
   scanLargeFiles(minBytes: number): Promise<LargeFileScan>;
   scanDuplicates(): Promise<DuplicateGroup[]>;
   trashPaths(paths: string[]): Promise<CleanResult>;
@@ -362,7 +372,7 @@ export interface CleanlyApi {
 
 /** Names of the request/response methods, used to wire IPC in preload and main. */
 export const API_METHODS = [
-  'system', 'disk', 'disks', 'fileIcons', 'scanJunk', 'cleanJunk', 'scanSpaces', 'scanFolder', 'scanLargeFiles', 'scanDuplicates', 'trashPaths',
+  'system', 'disk', 'disks', 'fileIcons', 'scanJunk', 'cleanJunk', 'scanSpaces', 'scanFolder', 'spaceGrowth', 'scanLargeFiles', 'scanDuplicates', 'trashPaths',
   'revealPath', 'startupItems', 'setStartupItem', 'installedApps', 'uninstallPlan', 'closeApp', 'runUninstaller', 'scanLeftovers', 'removeLeftovers', 'scanOrphans', 'systemTasks', 'runSystemTasks', 'openStorageSettings', 'history', 'undoHistory', 'openTrash', 'protection', 'getSettings',
   'setSettings', 'setApiKey', 'askAi', 'tipsProfile', 'startTip', 'sendFeedback', 'openExternal',
   'cancelScan', 'pickFolder',

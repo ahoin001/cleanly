@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { AiProvider, Background, Settings as SettingsData, Theme } from '../../shared/types';
+import type { AiProvider, Background, Schedule, Settings as SettingsData, Theme } from '../../shared/types';
 import { api } from '../api';
 import { BrandMark, Icon } from '../components/Icon';
 import { ScreenHead, Segmented, Toggle } from '../components/ui';
@@ -239,6 +239,65 @@ export default function Settings() {
           </div>
           <p className="sy-note" style={{ margin: '6px 0 0' }}>
             Caches and temporary files are deleted for good. Your own files always go to the Trash, so you can restore them.
+          </p>
+        </section>
+
+        <section className="card-w panel">
+          <div className="sy-set-head">
+            <span className="chip-ico">
+              <Icon name="clock" />
+            </span>
+            <h2>In the background</h2>
+          </div>
+          <div className="sy-opt col">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div className="grow">
+                <b>Scheduled scan</b>
+                <small>Looks for junk on its own and tells you when there is a lot</small>
+              </div>
+              {spin('schedule')}
+            </div>
+            <Segmented<Schedule>
+              label="Scheduled scan"
+              value={settings.schedule}
+              options={[
+                { value: 'off', label: 'Off' },
+                { value: 'daily', label: 'Daily' },
+                { value: 'weekly', label: 'Weekly' },
+              ]}
+              onChange={(v) => void save('schedule', { schedule: v })}
+            />
+          </div>
+          <div className="sy-opt">
+            <div className="grow">
+              <b>Clean safe items automatically</b>
+              <small>After a scheduled scan, remove only what is marked Safe</small>
+            </div>
+            {spin('auto')}
+            <Toggle checked={settings.autoCleanSafe} label="Clean safe items automatically" onChange={(v) => void save('auto', { autoCleanSafe: v })} />
+          </div>
+          <div className="sy-opt col">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div className="grow">
+                <b>Low space warning</b>
+                <small>A notification when the system drive has less free space than this</small>
+              </div>
+              {spin('low')}
+            </div>
+            <Segmented<string>
+              label="Low space warning"
+              value={String([0, 10, 25, 50].includes(settings.lowSpaceGb) ? settings.lowSpaceGb : 0)}
+              options={[
+                { value: '0', label: 'Off' },
+                { value: '10', label: '10 GB' },
+                { value: '25', label: '25 GB' },
+                { value: '50', label: '50 GB' },
+              ]}
+              onChange={(v) => void save('low', { lowSpaceGb: Number(v) })}
+            />
+          </div>
+          <p className="sy-note" style={{ margin: '6px 0 0' }}>
+            These run while Cleanly is open, including when it is minimized. They do not run after you quit it.
           </p>
         </section>
 

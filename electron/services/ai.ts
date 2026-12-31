@@ -125,6 +125,14 @@ function buildContext(ctx: AiContext): { data: Record<string, unknown>; known: S
     spaces.forEach((s) => remember(s.name));
   }
 
+  const apps = list(raw.apps)
+    .map((a) => ({ name: text(a.name, 120), size: size(a.size), lastUsed: size(a.lastUsed) }))
+    .filter((a) => a.name)
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 60)
+    .map((a) => ({ name: a.name, size: a.size || null, lastUsed: a.lastUsed ? new Date(a.lastUsed).toISOString().slice(0, 10) : null }));
+  if (apps.length) data.installedApps = apps;
+
   return { data, known };
 }
 

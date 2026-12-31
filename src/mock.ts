@@ -119,7 +119,8 @@ function initialJunk(): JunkCategory[] {
 
 /** Splits a category's size over its locations, so the demo has places to untick. */
 function withItems(list: JunkCategory[]): JunkCategory[] {
-  return list.map((c) => {
+  // Windows Update downloads moved to the administrator section
+  return list.filter((c) => !/windows update/i.test(c.name)).map((c) => {
     if (c.locations.length < 2) return c;
     const weights = c.locations.map((_, i) => 1 / (i + 1.3));
     const wsum = weights.reduce((a, b) => a + b, 0);
@@ -583,6 +584,18 @@ export function createMockApi(): CleanlyApi {
       return { name, path: dir, size: total, kind: 'folder', icon: 'folder', reclaimable: 0, children: children.sort((a, b) => b.size - a.size), app: app && { id: app.id, name: app.name } };
     },
 
+    async spaceGrowth(root) {
+      await wait(100, 300);
+      if (root) return null;
+      const pick = (name: string) => tree.children?.find((c) => c.name === name);
+      const items = [
+        { node: pick('AppData'), delta: 6.3 * GB, isNew: false },
+        { node: pick('Videos'), delta: 2.9 * GB, isNew: false },
+        { node: pick('Downloads'), delta: 1.4 * GB, isNew: false },
+      ].flatMap((x) => (x.node ? [{ path: x.node.path, name: x.node.name, size: x.node.size, delta: x.delta, isNew: x.isNew }] : []));
+      return { since: now - 9 * DAY, items };
+    },
+
     async scanJunk() {
       await walk(
         'junk',
@@ -807,7 +820,7 @@ export function createMockApi(): CleanlyApi {
       const hasReg = picked.some((l) => l.kind === 'registry' || l.kind === 'startup');
       const entry: HistoryEntry = {
         id: `h${history.length + 1}-${Date.now()}`, at: Date.now(), kind: 'leftovers',
-        title: names.length === 1 ? `Leftovers of ${names[0]}` : `Leftovers of ${names.length} apps`,
+        title: names.length === 1 ? (names[0] === 'No installed app' ? 'Folders of removed apps' : `Leftovers of ${names[0]}`) : `Leftovers of ${names.length} apps`,
         freed, trashed, removed: picked.length, items: picked.map((l) => l.detail), more: 0,
         note: hasReg ? 'Registry settings were saved first and can be put back' : undefined,
         inTrash: trashed > 0, canUndo: hasReg, undone: false,

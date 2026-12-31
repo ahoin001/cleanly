@@ -1,12 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import type { AppLink, DiskInfo, SpaceNode } from '../../shared/types';
+import type { AppLink, DiskInfo, SpaceGrowth, SpaceNode } from '../../shared/types';
 import { api } from '../api';
 import { Bubbles, type BubbleDatum } from '../components/Bubbles';
 import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
 import { UninstallFlow } from '../components/UninstallFlow';
 import { Empty, Progress, ScreenHead, Segmented } from '../components/ui';
-import { formatBytes, shortPath, splitBytes } from '../lib/format';
+import { formatBytes, shortPath, splitBytes, timeAgo } from '../lib/format';
 import { useFileIcons } from '../lib/useFileIcons';
 import { driveName, useStore } from '../state';
 import './files.css';
@@ -28,6 +28,14 @@ interface Source {
 }
 // the picked source survives leaving the screen
 let lastSource = HOME_SRC;
+// things collected for removal while looking around; survives leaving the screen too
+interface Listed {
+  id: string;
+  path: string;
+  name: string;
+  size: number;
+}
+let savedList: Listed[] = [];
 
 export default function SpaceMap() {
   const { spaceMaps, spacesBusy, spacesFailed, scanSpaces, scanning, progress, system, disks, toast, go, neverTouch, refreshDisk } = useStore();
@@ -42,6 +50,13 @@ export default function SpaceMap() {
   const [working, setWorking] = useState(false);
   const [gone, setGone] = useState<Record<string, number>>({});
   const [uninstalling, setUninstalling] = useState<AppLink | null>(null);
+  const [grew, setGrew] = useState<SpaceGrowth | null>(null);
+  const [listed, setListedState] = useState<Listed[]>(savedList);
+  const [askList, setAskList] = useState(false);
+  const setListed = (next: Listed[]) => {
+    savedList = next;
+    setListedState(next);
+  };
 
   const sources = useMemo<Source[]>(
     () => [{ key: HOME_SRC, label: 'Home' }, ...(disks ?? []).map((d) => ({ key: d.mount, label: driveName(d), disk: d }))],
@@ -66,6 +81,20 @@ export default function SpaceMap() {
     setActing(null);
     loaded.current.clear();
   }, [tree]);
+
+  // what got bigger since an earlier map of the same place
+  useEffect(() => {
+    let live = true;
+    setGrew(null);
+    if (!tree) return;
+    api.spaceGrowth(root).then(
+      (g) => live && setGrew(g && g.items.length > 0 ? g : null),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [tree, root]);
 
   const current = trail.length ? trail[trail.length - 1] : tree;
   const kids = useMemo(() => [...(current?.children ?? [])].filter((c) => c.size > 0 && !(nodeId(c) in gone)).sort(bySize), [current, gone]);
@@ -148,6 +177,33 @@ export default function SpaceMap() {
     } finally {
       setWorking(false);
       setAskTrash(false);
+    }
+  };
+
+  const addToList = (node: SpaceNode) => {
+    const id = nodeId(node);
+    // a folder already on the list covers everything inside it
+    if (!listed.some((l) => l.id === id || node.path.startsWith(l.path + '\\') || node.path.startsWith(l.path + '/'))) {
+      setListed([...listed.filter((l) => !l.path.startsWith(node.path + '\\') && !l.path.startsWith(node.path + '/')), { id, path: node.path, name: node.name, size: node.size }]);
+    }
+    setActing(null);
+  };
+
+  const trashList = async () => {
+    setWorking(true);
+    try {
+      const res = await api.trashPaths(listed.map((l) => l.path));
+      const note = res.failed > 0 ? ` · ${res.skipped[0] ?? `${res.failed} left alone`}` : '';
+      toast(`${res.removed} ${res.removed === 1 ? 'item' : 'items'} moved to the Trash · ${formatBytes(res.trashed)}${note}`, res.removed > 0 ? 'ok' : 'err');
+      if (res.failed === 0) setGone((g) => ({ ...g, ...Object.fromEntries(listed.map((l) => [l.id, l.size])) }));
+      setListed([]);
+      void refreshDisk();
+      if (res.failed > 0) void rescan();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not move those to the Trash', 'err');
+    } finally {
+      setWorking(false);
+      setAskList(false);
     }
   };
 
@@ -303,6 +359,23 @@ export default function SpaceMap() {
                 <Icon name="reveal" />
               </button>
             </div>
+            {grew && current === tree && (
+              <div className="fx-grew">
+                <div className="fx-grew-head">
+                  <Icon name="clock" />
+                  Grew since {timeAgo(grew.since)}
+                </div>
+                {grew.items.slice(0, 4).map((g) => (
+                  <button key={g.path} type="button" className="fx-grew-row" title={g.path} onClick={() => open({ name: g.name, path: g.path, size: g.size, kind: 'folder', icon: 'folder', reclaimable: 0 })}>
+                    <span className="grow">{shortPath(g.path, home)}</span>
+                    <b>
+                      +{formatBytes(g.delta)}
+                      {g.isNew ? ' · new' : ''}
+                    </b>
+                  </button>
+                ))}
+              </div>
+            )}
             {current.app && current !== tree && (
               <div className="fx-hint">
                 <Icon name="apps" />
@@ -427,10 +500,16 @@ export default function SpaceMap() {
                                 </button>
                               )}
                               {c.advice !== 'keep' && !c.app && (
-                                <button type="button" className="btn small" onClick={() => setAskTrash(true)}>
-                                  <Icon name="trash" />
-                                  Move to Trash
-                                </button>
+                                <>
+                                  <button type="button" className="btn small" onClick={() => setAskTrash(true)}>
+                                    <Icon name="trash" />
+                                    Move to Trash
+                                  </button>
+                                  <button type="button" className="btn small" disabled={listed.some((l) => l.id === id)} onClick={() => addToList(c)}>
+                                    <Icon name="plus" />
+                                    {listed.some((l) => l.id === id) ? 'On the list' : 'Add to removal list'}
+                                  </button>
+                                </>
                               )}
                               <button type="button" className="btn small" onClick={() => reveal(c.path)}>
                                 <Icon name="reveal" />
@@ -451,6 +530,39 @@ export default function SpaceMap() {
               </div>
             )}
           </aside>
+        </div>
+      )}
+      {listed.length > 0 && (
+        <div className="fx-dock" role={askList ? 'alertdialog' : undefined} aria-label="Removal list">
+          <span className="chip-ico">
+            <Icon name="trash" />
+          </span>
+          <div className="grow">
+            {askList ? (
+              <>
+                <div className="fx-dock-q">
+                  Move {listed.length} {listed.length === 1 ? 'item' : 'items'} ({formatBytes(listed.reduce((n, l) => n + l.size, 0))}) to the Trash?
+                </div>
+                <div className="fx-dock-note">You can restore them from the Trash until you empty it.</div>
+              </>
+            ) : (
+              <>
+                <div className="fx-dock-q">
+                  Removal list: {listed.length} {listed.length === 1 ? 'item' : 'items'} · {formatBytes(listed.reduce((n, l) => n + l.size, 0))}
+                </div>
+                <div className="fx-dock-sub" title={listed.map((l) => l.path).join('\n')}>
+                  {listed.map((l) => l.name).join(', ')}
+                </div>
+              </>
+            )}
+          </div>
+          <button type="button" className="btn ghost" disabled={working} onClick={() => (askList ? setAskList(false) : setListed([]))}>
+            {askList ? 'Cancel' : 'Clear'}
+          </button>
+          <button type="button" className="btn primary" disabled={working} onClick={() => (askList ? void trashList() : setAskList(true))}>
+            {working ? <span className="spinner on-ink" /> : <Icon name="trash" />}
+            Move to Trash
+          </button>
         </div>
       )}
       {uninstalling && (

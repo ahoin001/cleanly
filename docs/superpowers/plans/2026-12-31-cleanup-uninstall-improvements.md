@@ -84,3 +84,12 @@ Files: `electron/services/logic/command.ts`, `logic/names.ts`, `logic/leftovers.
 ## Not in this plan
 
 - Reading the NTFS file table directly, and the install monitor. Both need native code.
+
+
+## Status (end of implementation)
+
+All five stages are implemented on `claude/project-thread-e7kxx8`. Checked: `npm run typecheck`, `npm test` (pure logic and the API contract) and `npm run build`, plus every new screen in the browser demo (`npm run demo`).
+
+Not checked: nothing here has run on Windows or macOS. Every OS command (PowerShell, reg.exe, schtasks, taskkill, osascript, pkgutil) is untested on a real machine and needs a pass there before release, starting with the elevated removals in `electron/services/logic/elevated.ts`.
+
+Known limits: scheduled scans and the low-space warning only run while Cleanly is open. The removal list lives in Space Map only. The abandoned-folder finder on macOS only judges folders named like bundle ids.

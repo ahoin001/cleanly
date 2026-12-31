@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { psRows } from './ps';
 import type { StartupItem } from '../../shared/types';
 
 interface RunResult {
@@ -229,7 +230,60 @@ async function listWindows(): Promise<StartupItem[]> {
   const folderTail = path.join('Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
   await listFolder(path.join(appData, folderTail), `HKCU\\${APPROVED}\\StartupFolder`, 'folder', 'Startup folder', false, items);
   await listFolder(path.join(programData, folderTail), `HKLM\\${APPROVED}\\StartupFolder`, 'folder-all', 'Startup folder (all users)', true, items);
+  await listTasks(items).catch(() => undefined);
   return items;
+}
+
+/* Scheduled tasks that start at sign-in or at boot: where updaters and launchers hide once they leave the Run keys. */
+
+const winTasks = new Map<string, { full: string }>();
+/** schtasks receives the name as one argument; these characters never appear in a real task name. */
+const SAFE_TASK = /^\\[^"<>|*?%\r\n\0]{1,240}$/;
+
+async function taskRows(): Promise<{ Path: string; Name: string; State: string; Exec: string }[]> {
+  const rows = await psRows<{ Path?: unknown; Name?: unknown; State?: unknown; Exec?: unknown }>(
+    "Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' -and @($_.Triggers | Where-Object { $_.CimClass.CimClassName -in 'MSFT_TaskLogonTrigger','MSFT_TaskBootTrigger' }).Count -gt 0 } | " +
+      "ForEach-Object { [pscustomobject]@{ Path=$_.TaskPath; Name=$_.TaskName; State=\"$($_.State)\"; Exec=(@($_.Actions | ForEach-Object { \"$($_.Execute) $($_.Arguments)\" }) -join ' ; ') } } | ConvertTo-Json -Compress",
+    30_000,
+  );
+  return rows.filter((r): r is { Path: string; Name: string; State: string; Exec: string } =>
+    typeof r.Path === 'string' && typeof r.Name === 'string' && typeof r.State === 'string' && typeof r.Exec === 'string');
+}
+
+async function listTasks(items: StartupItem[]): Promise<void> {
+  winTasks.clear();
+  for (const r of await taskRows()) {
+    const full = `${r.Path}${r.Name}`;
+    const id = `win:task:${full}`;
+    const canToggle = SAFE_TASK.test(full);
+    if (canToggle) winTasks.set(id, { full });
+    const command = expandEnv(r.Exec.trim());
+    items.push({
+      id,
+      name: r.Name,
+      command,
+      location: 'Scheduled task',
+      enabled: r.State !== 'Disabled',
+      impact: impactOf(r.Name, command),
+      canToggle,
+      needsAdmin: true,
+    });
+  }
+}
+
+async function setTask(id: string, enabled: boolean): Promise<void> {
+  if (winTasks.size === 0) await listTasks([]);
+  const target = winTasks.get(id);
+  if (!target) throw new Error('This item cannot be changed from Cleanly');
+  const schtasks = path.join(systemRoot(), 'System32', 'schtasks.exe');
+  const args = ['/Change', '/TN', target.full, enabled ? '/ENABLE' : '/DISABLE'];
+  const isSet = async () => (await taskRows()).some((r) => `${r.Path}${r.Name}` === target.full && (r.State !== 'Disabled') === enabled);
+  // tasks the user created themselves change without a prompt; the rest need one
+  await run(schtasks, args);
+  if (await isSet()) return;
+  const outcome = await runElevated(schtasks, args);
+  if (await isSet()) return;
+  throw new Error(outcome === 'cancelled' ? 'Permission was not given in the Windows prompt, so nothing changed' : 'Windows did not allow the change');
 }
 
 /** Turns "MicrosoftEdgeAutoLaunch_45AF..." or "electron.app.Notion" into something readable. */
@@ -278,6 +332,7 @@ async function runElevated(file: string, args: string[]): Promise<'done' | 'canc
 }
 
 async function setWindows(id: string, enabled: boolean): Promise<void> {
+  if (id.startsWith('win:task:')) return setTask(id, enabled);
   if (winTargets.size === 0) await listWindows();
   const target = winTargets.get(id);
   if (!target) throw new Error('This item cannot be changed from Cleanly');

@@ -15,11 +15,12 @@ Cleanly finds caches, temp files and forgotten downloads, shows where your space
 ## Features
 
 - **Smart Scan** — one tap shows how much you can reclaim and cleans the safe part.
-- **Cleanup** — temp files, browser caches (every profile of Chrome, Edge, Brave, Firefox, Safari…), app caches, crash reports, update leftovers, developer caches, Trash / Recycle Bin and old downloads. Every group is labelled *Safe*, *Review* or *Permanent*.
-- **Space Map** — your folders as glass bubbles sized by how much space they take. Drill into any folder, switch between your home folder and every drive (C:, D:, external volumes). Grab a bubble and throw it — they bump into each other.
+- **Cleanup** — open any group to untick single places inside it. Space only Windows can give back (update downloads, Delivery Optimization, old components) is cleaned behind one administrator prompt. Temp files, browser caches (every profile of Chrome, Edge, Brave, Firefox, Safari…), app caches, crash reports, update leftovers, developer caches, Trash / Recycle Bin and old downloads. Every group is labelled *Safe*, *Review* or *Permanent*.
+- **Space Map** — your folders as glass bubbles sized by how much space they take. Open any folder at any depth, switch between your home folder and every drive, and see what grew since the last map. Well-known folders come with plain advice (*Safe*, *Review*, *Keep*); a folder that belongs to an installed app offers to uninstall that app. Grab a bubble and throw it — they bump into each other.
 - **Large Files & Duplicates** — find the biggest files on all your drives and exact duplicate copies, with real file icons.
 - **Speed** — see which apps start with your computer and switch them off. System-wide items ask for permission, exactly like Task Manager.
-- **Applications** — every installed app with its real icon, size and last use; uninstall with the app's own uninstaller (Windows) or move it to the Trash (macOS).
+- **Applications** — every installed app (Microsoft Store apps too) with its real icon, size and last use. Uninstalling closes the app, runs its own uninstaller, waits for it, then lists what was left behind — folders, registry settings, shortcuts, startup entries, scheduled tasks and services — with only the sure matches ticked. Also: uninstall several apps at once, reset an app, remove one whose uninstaller is broken, and find folders left by apps that are already gone.
+- **History** — everything Cleanly removed, with registry settings saved first so they can be put back.
 - **Protection** — a quick check that the security built into your system (Microsoft Defender and firewall, or Gatekeeper, XProtect and SIP) is switched on and up to date. Cleanly does not replace your antivirus.
 - **Assistant** — ask Claude or ChatGPT *"what can I safely delete?"* using your own API key.
 
@@ -30,6 +31,8 @@ Cleaning tools should never cost you a file. Cleanly is built around a few hard 
 - **Caches are deleted, your files go to the Trash.** Caches, temp files and logs rebuild themselves, so they are removed for good (moving them to the Trash would free nothing). Anything you made — large files, duplicates, old downloads, apps — always goes to the system Trash, so you can restore it.
 - **Only known places.** The app decides what to clean from the category, never from a path the interface sends. Every path is resolved to its real, full form and checked again before anything is touched.
 - **System folders are off limits.** Drive roots, your home folder itself, Windows, Program Files, `$RECYCLE.BIN`, System Volume Information, network paths, symlinks and junctions are refused — including tricks like Windows short names (`DOCUME~1`) and trailing dots.
+- **Administrator rights are narrow.** With your permission in the system prompt, Cleanly can remove an uninstalled app's own folder in Program Files or ProgramData, its registry key, service or scheduled task, and nothing else there. Each such step is checked against a fixed list of rules first, registry keys are saved before they are deleted, and these removals are labelled *Permanent*.
+- **A "never touch" list.** Folders you add in Settings are never listed and never removed, on every screen.
 - **Files in use are skipped.** Temp files touched in the last 24 hours and locked files are left alone and reported.
 - **Reversible speed tweaks.** Startup items are switched off with the same setting Task Manager uses; nothing is deleted, and you can switch them back on any time.
 

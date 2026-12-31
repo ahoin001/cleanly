@@ -30,3 +30,6 @@ export function cancelTask(task: unknown): void {
 export function stopIfCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new Error(CANCELLED);
 }
+
+/** Is a scan of this kind going on right now? */
+export const isRunning = (task: Task): boolean => (running.get(task)?.size ?? 0) > 0;
