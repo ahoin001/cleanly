@@ -1,6 +1,9 @@
 import os from 'node:os';
 import path from 'node:path';
-import type { LargeFile, ScanProgress } from '../../shared/types';
+import type { LargeFile, LargeFileScan, ScanProgress } from '../../shared/types';
+import { appFinder } from './apps';
+import { localOnly } from './cloud';
+import { exclusionList, isExcluded } from './exclusions';
 import { dataDriveMounts, listDisks } from './disk';
 import { displayPath, isInside, localAppData, samePath, walk, type WalkFile } from './walk';
 
@@ -49,7 +52,7 @@ const SYSTEM_FILES = /^(pagefile\.sys|hiberfil\.sys|swapfile\.sys|dumpstack\.log
 const TOTAL_ENTRIES = 4_000_000;
 
 /** Biggest files under the home folder and on every other fixed drive, at least minBytes each. */
-export async function scanLargeFiles(minBytes: unknown, progress: Progress): Promise<LargeFile[]> {
+export async function scanLargeFiles(minBytes: unknown, progress: Progress, signal?: AbortSignal): Promise<LargeFileScan> {
   const n = Number(minBytes);
   const min = Number.isFinite(n) && n >= MB ? n : 100 * MB;
   const home = os.homedir();
@@ -75,8 +78,12 @@ export async function scanLargeFiles(minBytes: unknown, progress: Progress): Pro
   const homePhase = 'Looking for large files';
   progress({ task: 'large', phase: homePhase, done: 0, total: 0 });
 
+  const never = await exclusionList();
+  let partial = false;
   const collect = (f: WalkFile) => {
-    if (f.size < min) return;
+    // onDisk is 0 for an online-only cloud file: it takes no space here, and trashing it would delete it everywhere
+    if (f.size < min || f.onDisk === 0) return;
+    if (never.length > 0 && isExcluded(f.path, never)) return;
     found.push({ path: f.path, name: f.name, size: f.size, modified: f.mtimeMs, accessed: f.atimeMs, kind: kindOf(f.name) });
     if (found.length > MAX_RESULTS * 10) trim();
   };
@@ -88,13 +95,15 @@ export async function scanLargeFiles(minBytes: unknown, progress: Progress): Pro
   };
 
   const homeStats = await walk(home, {
+    signal,
     maxEntries: MAX_ENTRIES,
     skipDir: (p, name) =>
-      skipSet.has(p.toLowerCase()) || (CACHE_DIRS.has(name.toLowerCase()) && isInside(appData, p)),
+      skipSet.has(p.toLowerCase()) || (CACHE_DIRS.has(name.toLowerCase()) && isInside(appData, p)) || isExcluded(p, never),
     onFile: collect,
     onTick: ticker(homePhase),
   });
   seen += homeStats.files + homeStats.dirs;
+  partial ||= homeStats.truncated;
 
   let drives: { mount: string; label: string }[] = [];
   try {
@@ -105,13 +114,17 @@ export async function scanLargeFiles(minBytes: unknown, progress: Progress): Pro
   }
   for (const d of drives) {
     const budget = Math.min(MAX_ENTRIES, TOTAL_ENTRIES - seen);
-    if (budget <= 0) break;
+    if (budget <= 0) {
+      partial = true;
+      break;
+    }
     const phase = `Looking on ${d.label}`;
     progress({ task: 'large', phase, done: seen, total: 0 });
     const stats = await walk(d.mount, {
+      signal,
       maxEntries: budget,
       skipDir: (p, name, depth) =>
-        isInside(home, p) || samePath(home, p) ||
+        isInside(home, p) || samePath(home, p) || isExcluded(p, never) ||
         (depth === 1 && (DRIVE_SKIP_TOP.has(name.toLowerCase()) || name.startsWith(isWin ? '$' : '.'))),
       onFile: (f) => {
         if (f.depth === 1 && SYSTEM_FILES.test(f.name)) return;
@@ -120,9 +133,14 @@ export async function scanLargeFiles(minBytes: unknown, progress: Progress): Pro
       onTick: ticker(phase),
     });
     seen += stats.files + stats.dirs;
+    partial ||= stats.truncated;
   }
 
   trim();
+  // Second opinion from Windows itself; when it cannot say, the block count above already did the filtering.
+  found = (await localOnly(found)) ?? found;
+  const owner = await appFinder();
+  for (const f of found) f.app = owner(f.path);
   progress({ task: 'large', phase: 'Done', done: found.length, total: found.length });
-  return found;
+  return { files: found, partial };
 }

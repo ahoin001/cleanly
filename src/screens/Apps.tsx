@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { InstalledApp } from '../../shared/types';
+import type { InstalledApp, UninstallMode } from '../../shared/types';
 import { api } from '../api';
 import { Icon } from '../components/Icon';
+import { UninstallFlow, type FlowMode } from '../components/UninstallFlow';
 import { Empty, ScreenHead, Segmented } from '../components/ui';
 import { formatBytes, sum, timeAgo } from '../lib/format';
 import { useFileIcons } from '../lib/useFileIcons';
@@ -56,8 +57,9 @@ export default function Apps() {
   const [failed, setFailed] = useState(false);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<Sort>('size');
-  const [confirming, setConfirming] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [flow, setFlow] = useState<{ apps: InstalledApp[]; mode: FlowMode } | null>(null);
+  const [menu, setMenu] = useState<string | null>(null);
+  const [marked, setMarked] = useState<Set<string>>(new Set());
 
   const load = useCallback(
     async (quiet = false) => {
@@ -94,22 +96,26 @@ export default function Apps() {
     });
   }, [apps, query, sort]);
 
-  const uninstall = async (app: InstalledApp) => {
-    setConfirming(null);
-    setBusy(app.id);
-    try {
-      const res = await api.uninstallApp(app.id);
-      toast(res.message || (res.ok ? `${app.name} removed` : `Could not uninstall ${app.name}`), res.ok ? 'ok' : 'err');
-      if (res.ok) {
-        void load(true);
-        void refreshDisk();
-      }
-    } catch (e) {
-      toast(e instanceof Error ? e.message : `Could not uninstall ${app.name}`, 'err');
-    } finally {
-      setBusy(null);
+  const mark = (id: string) =>
+    setMarked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const open = (list: InstalledApp[], mode: UninstallMode) => {
+    setMenu(null);
+    if (list.length > 0) setFlow({ apps: list, mode });
+  };
+  const closeFlow = (changed: boolean) => {
+    setFlow(null);
+    if (changed) {
+      setMarked(new Set());
+      void load(true);
+      void refreshDisk();
     }
   };
+  const markedApps = (apps ?? []).filter((a) => marked.has(a.id) && a.canUninstall);
 
   // Stable list (biggest apps first, like the default view) so searching or re-sorting never restarts icon loading.
   const iconPaths = useMemo(() => [...(apps ?? [])].sort((a, b) => (b.size ?? -1) - (a.size ?? -1)).map((a) => a.iconPath), [apps]);
@@ -119,7 +125,7 @@ export default function Apps() {
 
   return (
     <div className="screen sy-screen">
-      <ScreenHead title="Applications" sub="Everything installed on this computer. Remove what you no longer use with the app's own uninstaller.">
+      <ScreenHead title="Applications" sub="Everything installed on this computer. Uninstall what you no longer use, then clear out what the uninstaller leaves behind.">
         {apps && (
           <div className="sy-head-meta">
             <b>{apps.length}</b> apps
@@ -155,6 +161,16 @@ export default function Apps() {
             { value: 'used', label: 'Last used' },
           ]}
         />
+        <button type="button" className="btn small" title="Find folders left by apps that are no longer installed" onClick={() => setFlow({ apps: [], mode: 'orphans' })}>
+          <Icon name="search" />
+          Find leftovers
+        </button>
+        {markedApps.length > 0 && (
+          <button type="button" className="btn small primary" onClick={() => open(markedApps, 'uninstall')}>
+            <Icon name="trash" />
+            Uninstall {markedApps.length} {markedApps.length === 1 ? 'app' : 'apps'}
+          </button>
+        )}
       </div>
 
       <section className="card-w panel rise" style={{ animationDelay: '0.12s' }}>
@@ -187,11 +203,19 @@ export default function Apps() {
             <div className="list">
               {shown.map((app) => (
                 <div key={app.id} className="row">
+                  <input
+                    type="checkbox"
+                    className="check"
+                    aria-label={`Select ${app.name}`}
+                    checked={marked.has(app.id)}
+                    disabled={!app.canUninstall}
+                    onChange={() => mark(app.id)}
+                  />
                   <AppIcon app={app} src={app.iconPath ? icons[app.iconPath] : undefined} />
                   <div className="grow">
                     <div className="title">{app.name}</div>
                     <div className="sub">
-                      {[app.publisher, app.version && `v${app.version}`].filter(Boolean).join(' · ') || 'Unknown publisher'}
+                      {[app.publisher, app.version && `v${app.version}`, app.store && 'Microsoft Store'].filter(Boolean).join(' · ') || 'Unknown publisher'}
                     </div>
                   </div>
                   <div className="sy-meta">
@@ -199,31 +223,38 @@ export default function Apps() {
                     {app.lastUsed ? <small>Used {timeAgo(app.lastUsed)}</small> : null}
                   </div>
                   <div className="sy-act">
-                    {busy === app.id ? (
-                      <span className="sy-lock">
-                        <span className="spinner" />
-                        Starting uninstaller
-                      </span>
-                    ) : confirming === app.id ? (
-                      <div className="sy-confirm">
-                        <span>Uninstall?</span>
-                        <button type="button" className="btn small ghost" onClick={() => setConfirming(null)}>
-                          Cancel
-                        </button>
-                        <button type="button" className="btn small danger" onClick={() => void uninstall(app)}>
+                    {app.canUninstall ? (
+                      <>
+                        <button type="button" className="btn small" onClick={() => open([app], 'uninstall')}>
+                          <Icon name="trash" />
                           Uninstall
                         </button>
-                      </div>
-                    ) : app.canUninstall ? (
-                      <button
-                        type="button"
-                        className="btn small"
-                        disabled={busy !== null}
-                        onClick={() => setConfirming(app.id)}
-                      >
-                        <Icon name="trash" />
-                        Uninstall
-                      </button>
+                        {!app.store && (
+                        <span className="sy-menu-wrap">
+                          <button
+                            type="button"
+                            className="btn small ghost sy-more"
+                            aria-label={`More for ${app.name}`}
+                            aria-expanded={menu === app.id}
+                            onClick={() => setMenu(menu === app.id ? null : app.id)}
+                          >
+                            <Icon name="more" />
+                          </button>
+                          {menu === app.id && (
+                            <span className="sy-menu" role="menu">
+                              <button type="button" role="menuitem" onClick={() => open([app], 'reset')}>
+                                <b>Reset</b>
+                                <small>Keep the app, remove its settings and data</small>
+                              </button>
+                              <button type="button" role="menuitem" onClick={() => open([app], 'force')}>
+                                <b>Remove by force</b>
+                                <small>For a broken or missing uninstaller</small>
+                              </button>
+                            </span>
+                          )}
+                        </span>
+                        )}
+                      </>
                     ) : (
                       <span className="sy-lock" title="This app is part of the system or managed elsewhere">
                         <Icon name="lock" />
@@ -237,6 +268,7 @@ export default function Apps() {
           </>
         )}
       </section>
+      {flow && <UninstallFlow apps={flow.apps} mode={flow.mode} onClose={closeFlow} />}
     </div>
   );
 }

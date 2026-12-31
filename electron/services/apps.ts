@@ -1,11 +1,15 @@
-import { shell } from 'electron';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { InstalledApp } from '../../shared/types';
+import { winEnv } from './elevate';
+import { plausibleInstallDir } from './logic/installDir';
+import { decodeUserAssistName, lastRunFromHex } from './logic/userAssist';
+import { psRows } from './ps';
 import { regQuery, type RegKey } from './startup';
+import { dirSize, isInside, samePath } from './walk';
 
 interface RunResult {
   ok: boolean;
@@ -45,10 +49,38 @@ const WIN_ROOTS = [
   `HKCU\\Software\\${UNINSTALL}`,
 ];
 
-/** id -> uninstall command read from the registry. The renderer only ever sends ids. */
-const winCommands = new Map<string, string>();
-/** id -> .app path for macOS. */
-const macPaths = new Map<string, string>();
+/** What the registry says about one installed program. The renderer only ever sends ids. */
+export interface WinEntry {
+  /** full key path as reg.exe prints it: HKEY_LOCAL_MACHINE\SOFTWARE\...\Uninstall\Foo */
+  keyPath: string;
+  name: string;
+  publisher?: string;
+  /** InstallLocation as written by the installer; not yet checked for plausibility */
+  location?: string;
+  /** raw UninstallString */
+  command?: string;
+  displayIcon?: string;
+}
+export interface MacEntry {
+  path: string;
+  name: string;
+  bundleId?: string;
+}
+
+/** A Microsoft Store (packaged) app. */
+export interface StoreEntry {
+  fullName: string;
+  name: string;
+  publisher?: string;
+}
+
+const winEntries = new Map<string, WinEntry>();
+const storeEntries = new Map<string, StoreEntry>();
+export const storeEntry = (id: string) => storeEntries.get(id);
+const macEntries = new Map<string, MacEntry>();
+
+export const winEntry = (id: string) => winEntries.get(id);
+export const macEntry = (id: string) => macEntries.get(id);
 
 function str(key: RegKey, name: string): string | undefined {
   const v = key.values.get(name)?.data.trim();
@@ -149,8 +181,8 @@ async function mainExe(location: string | undefined, appName: string): Promise<s
 }
 
 async function listWindows(): Promise<InstalledApp[]> {
-  winCommands.clear();
-  const byKey = new Map<string, { app: InstalledApp; command?: string; displayIcon?: string; score: number }>();
+  const fresh = new Map<string, WinEntry>();
+  const byKey = new Map<string, { app: InstalledApp; command?: string; displayIcon?: string; keyPath: string; score: number }>();
   const all = await Promise.all(WIN_ROOTS.map((root) => regQuery(root, true)));
   for (const key of all.flat()) {
     const name = str(key, 'DisplayName');
@@ -176,7 +208,7 @@ async function listWindows(): Promise<InstalledApp[]> {
     const score = (app.size ? 2 : 0) + (command ? 4 : 0) + (app.publisher ? 1 : 0);
     const dedupe = `${name.toLowerCase()}|${app.version ?? ''}`;
     const prev = byKey.get(dedupe);
-    if (!prev || score > prev.score) byKey.set(dedupe, { app, command, displayIcon: str(key, 'DisplayIcon'), score });
+    if (!prev || score > prev.score) byKey.set(dedupe, { app, command, displayIcon: str(key, 'DisplayIcon'), keyPath: key.path, score });
   }
   const entries = [...byKey.values()];
   await mapLimit(entries, 8, async (e) => {
@@ -186,50 +218,78 @@ async function listWindows(): Promise<InstalledApp[]> {
       e.app.iconPath = undefined;
     }
   });
+  // The registry size is optional and many installers leave it out: measure the install folder instead.
+  const ctx = { platform: 'win32' as const, home: os.homedir(), systemRoot: winEnv().systemRoot, programDirs: [...winEnv().programFiles, winEnv().programData] };
+  const lastRuns = await userAssistRuns();
+  await mapLimit(entries, 4, async (e) => {
+    const dir = e.app.path && plausibleInstallDir(e.app.path, ctx) ? path.resolve(e.app.path) : undefined;
+    if (dir && !e.app.size) {
+      const measured = await dirSize(dir, { maxEntries: 150_000 }).catch(() => 0);
+      if (measured > 0) e.app.size = measured;
+    }
+    if (dir) {
+      let last = 0;
+      for (const [exe, at] of lastRuns) if (at > last && isInside(dir, exe)) last = at;
+      if (last > 0) e.app.lastUsed = last;
+    }
+  });
   const apps: InstalledApp[] = [];
-  for (const { app, command } of entries) {
-    if (app.canUninstall && command) winCommands.set(app.id, command);
+  for (const { app, command, displayIcon, keyPath } of entries) {
+    fresh.set(app.id, { keyPath, name: app.name, publisher: app.publisher, location: app.path, command: app.canUninstall ? command : undefined, displayIcon });
     apps.push(app);
   }
+  // swap in one step so a lookup during a refresh never sees an empty table
+  winEntries.clear();
+  for (const [k, v] of fresh) winEntries.set(k, v);
   return apps;
 }
 
-/** Makes a registry uninstall string runnable through cmd.exe. */
-function normalizeCommand(raw: string): string {
-  let cmd = raw.trim();
-  // MsiExec /I opens the repair/modify wizard; /X is the actual uninstall.
-  cmd = cmd.replace(/^(\S*msiexec(?:\.exe)?\s+)\/I(\s*\{)/i, '$1/X$2');
-  if (!cmd.startsWith('"')) {
-    // Unquoted "C:\Program Files\Foo\uninst.exe /S" would split at the first space.
-    const exe = /^(.+?\.exe)(\s|$)/i.exec(cmd);
-    if (exe && exe[1].includes(' ') && existsSync(exe[1])) cmd = `"${exe[1]}"${cmd.slice(exe[1].length)}`;
+/** When each program was last started from Explorer, by full exe path. Empty when Windows keeps no record. */
+async function userAssistRuns(): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  try {
+    const keys = await regQuery('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist', true);
+    for (const key of keys) {
+      if (!/\\Count$/i.test(key.path)) continue;
+      for (const [name, v] of key.values) {
+        if (v.type !== 'REG_BINARY') continue;
+        const decoded = decodeUserAssistName(name);
+        const at = decoded ? lastRunFromHex(v.data) : null;
+        if (!decoded || !at) continue;
+        const exe = path.resolve(expandEnv(decoded));
+        if (at > (out.get(exe) ?? 0)) out.set(exe, at);
+      }
+    }
+  } catch {
+    // no record: "last used" stays empty
   }
-  return cmd;
+  return out;
 }
 
-async function uninstallWindows(id: string): Promise<{ ok: boolean; message: string }> {
-  if (winCommands.size === 0) await listWindows();
-  const command = winCommands.get(id);
-  if (!command) return { ok: false, message: 'This app has no uninstaller' };
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (r: { ok: boolean; message: string }) => {
-      if (settled) return;
-      settled = true;
-      resolve(r);
-    };
-    try {
-      // shell:true is limited to this registry-sourced string; renderer input never reaches it.
-      const child = spawn(normalizeCommand(command), { shell: true, detached: true, stdio: 'ignore', windowsHide: false });
-      child.once('error', () => done({ ok: false, message: 'Could not start the uninstaller' }));
-      child.once('spawn', () => {
-        child.unref();
-        done({ ok: true, message: 'The uninstaller is open' });
-      });
-    } catch {
-      done({ ok: false, message: 'Could not start the uninstaller' });
-    }
+/** Microsoft Store apps the user installed (frameworks and Windows' own parts are left out). */
+async function listStore(): Promise<InstalledApp[]> {
+  const rows = await psRows<{ Name?: unknown; PackageFullName?: unknown; Publisher?: unknown; Version?: unknown; InstallLocation?: unknown; Display?: unknown }>(
+    "Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage -and $_.SignatureKind -eq 'Store' -and -not $_.NonRemovable } | ForEach-Object { " +
+      "$d = $null; try { $d = (Get-AppxPackageManifest $_).Package.Properties.DisplayName } catch {}; " +
+      "[pscustomobject]@{ Name=$_.Name; PackageFullName=$_.PackageFullName; Publisher=$_.Publisher; Version=\"$($_.Version)\"; InstallLocation=$_.InstallLocation; Display=$d } } | ConvertTo-Json -Compress",
+    60_000,
+  );
+  const fresh = new Map<string, StoreEntry>();
+  const apps: InstalledApp[] = [];
+  await mapLimit(rows, 4, async (r) => {
+    if (typeof r.Name !== 'string' || typeof r.PackageFullName !== 'string') return;
+    // names that were never translated ("ms-resource:AppName") fall back to the package name's last part
+    const display = typeof r.Display === 'string' && r.Display && !/^ms-resource:/i.test(r.Display) ? r.Display : r.Name.split('.').pop() || r.Name;
+    const publisher = typeof r.Publisher === 'string' ? /CN=([^,]+)/.exec(r.Publisher)?.[1] : undefined;
+    const location = typeof r.InstallLocation === 'string' && r.InstallLocation ? r.InstallLocation : undefined;
+    const id = `store:${shortHash(r.Name.toLowerCase())}`;
+    const size = location ? await dirSize(location, { maxEntries: 150_000 }).catch(() => 0) : 0;
+    fresh.set(id, { fullName: r.PackageFullName, name: display, publisher });
+    apps.push({ id, name: display, version: typeof r.Version === 'string' ? r.Version : undefined, publisher, size: size || undefined, store: true, canUninstall: true });
   });
+  storeEntries.clear();
+  for (const [k, v] of fresh) storeEntries.set(k, v);
+  return apps;
 }
 
 /* ---------- macOS ---------- */
@@ -325,7 +385,7 @@ async function lastUsedDates(paths: string[]): Promise<Map<string, number>> {
 }
 
 async function listMac(): Promise<InstalledApp[]> {
-  macPaths.clear();
+  macEntries.clear();
   const bundlePaths = await findAppBundles();
   const [bundles, sizes, used] = await Promise.all([
     mapLimit(bundlePaths, 8, readBundle),
@@ -342,7 +402,7 @@ async function listMac(): Promise<InstalledApp[]> {
     } catch {
       installed = undefined;
     }
-    if (!isApple) macPaths.set(id, b.path);
+    if (!isApple) macEntries.set(id, { path: b.path, name: b.name, bundleId: b.bundleId });
     apps.push({
       id,
       name: b.name,
@@ -359,46 +419,51 @@ async function listMac(): Promise<InstalledApp[]> {
   return apps;
 }
 
-function isAllowedAppPath(p: string): boolean {
+export function isAllowedAppPath(p: string): boolean {
   const roots = ['/Applications/', path.join(os.homedir(), 'Applications') + '/'];
   const resolved = path.resolve(p);
   return resolved.endsWith('.app') && roots.some((r) => resolved.startsWith(r)) && !resolved.startsWith('/System/');
 }
 
-async function uninstallMac(id: string): Promise<{ ok: boolean; message: string }> {
-  if (macPaths.size === 0) await listMac();
-  const appPath = macPaths.get(id);
-  if (!appPath || !isAllowedAppPath(appPath)) return { ok: false, message: 'This app cannot be removed from Cleanly' };
-  try {
-    await fs.lstat(appPath);
-  } catch {
-    return { ok: false, message: 'The app is already gone' };
-  }
-  try {
-    await shell.trashItem(appPath);
-    macPaths.delete(id);
-    return { ok: true, message: 'Moved to Trash. You can put it back from there' };
-  } catch {
-    return { ok: false, message: 'macOS needs your permission. Drag the app to the Trash in Finder' };
-  }
-}
-
 /* ---------- Public API ---------- */
 
-export async function listApps(): Promise<InstalledApp[]> {
-  let apps: InstalledApp[] = [];
-  try {
-    if (process.platform === 'win32') apps = await listWindows();
-    else if (process.platform === 'darwin') apps = await listMac();
-  } catch {
-    apps = [];
-  }
-  return apps.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+let lastApps: InstalledApp[] | null = null;
+let listing: Promise<InstalledApp[]> | null = null;
+
+export function listApps(): Promise<InstalledApp[]> {
+  // one listing at a time: a second caller gets the same answer
+  listing ??= (async () => {
+    let apps: InstalledApp[] = [];
+    try {
+      if (process.platform === 'win32') {
+        const [classic, store] = await Promise.all([listWindows(), listStore().catch(() => [])]);
+        apps = [...classic, ...store];
+      } else if (process.platform === 'darwin') apps = await listMac();
+    } catch {
+      apps = [];
+    }
+    lastApps = apps.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    return lastApps;
+  })().finally(() => {
+    listing = null;
+  });
+  return listing;
 }
 
-export async function uninstallApp(id: string): Promise<{ ok: boolean; message: string }> {
-  if (typeof id !== 'string') return { ok: false, message: 'Invalid request' };
-  if (process.platform === 'win32') return uninstallWindows(id);
-  if (process.platform === 'darwin') return uninstallMac(id);
-  return { ok: false, message: 'Uninstalling is not supported on this system' };
+/** Finds the installed app whose folder holds a path. Lists apps first when that has not happened yet. */
+export async function appFinder(): Promise<(p: string) => { id: string; name: string } | undefined> {
+  const apps = (lastApps ?? (await listApps().catch(() => []))).filter((a) => a.canUninstall && a.path && path.isAbsolute(a.path));
+  const isWin = process.platform === 'win32';
+  const ctx = isWin
+    ? { platform: 'win32' as const, home: os.homedir(), systemRoot: winEnv().systemRoot, programDirs: [...winEnv().programFiles, winEnv().programData] }
+    : { platform: process.platform === 'darwin' ? ('darwin' as const) : ('linux' as const), home: os.homedir() };
+  const dirs = apps
+    .filter((a) => !isWin || plausibleInstallDir(a.path, ctx))
+    .map((a) => ({ dir: path.resolve(a.path!), id: a.id, name: a.name }))
+    // the deepest folder wins, so a launcher does not claim the games inside it
+    .sort((a, b) => b.dir.length - a.dir.length);
+  return (p) => {
+    const hit = dirs.find((d) => samePath(d.dir, p) || isInside(d.dir, p));
+    return hit && { id: hit.id, name: hit.name };
+  };
 }

@@ -8,9 +8,9 @@ import { useStore } from '../state';
 import './system.css';
 
 const GROUPS: { impact: StartupItem['impact']; title: string; hint: string }[] = [
-  { impact: 'high', title: 'High impact', hint: 'These slow your start the most' },
-  { impact: 'medium', title: 'Medium impact', hint: 'Noticeable, but lighter' },
-  { impact: 'low', title: 'Low impact', hint: 'Barely felt at login' },
+  { impact: 'high', title: 'High impact', hint: 'Likely to slow your start the most' },
+  { impact: 'medium', title: 'Medium impact', hint: 'Probably noticeable, but lighter' },
+  { impact: 'low', title: 'Low impact', hint: 'Probably barely felt at login' },
 ];
 
 const ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\|\/)/i;
@@ -82,7 +82,7 @@ export default function Speed() {
 
   return (
     <div className="screen sy-screen">
-      <ScreenHead title="Speed" sub="Pick which apps launch with your computer. Fewer at login means a quicker, calmer start.">
+      <ScreenHead title="Speed" sub="Pick which apps launch with your computer, including scheduled tasks. Fewer at login means a quicker start. Impact is an estimate from the kind of app, not a measurement.">
         <button type="button" className="btn small" onClick={() => void load()} disabled={loading}>
           {loading ? <span className="spinner" /> : <Icon name="history" />}
           Refresh

@@ -137,7 +137,7 @@ export default function Assistant() {
     if (largeFiles) return largeFiles;
     try {
       const found = await api.scanLargeFiles(LARGE_MIN);
-      const ctx = [...found]
+      const ctx = [...found.files]
         .sort((a, b) => b.size - a.size)
         .slice(0, 60)
         .map((f) => ({ path: f.path, size: f.size, modified: f.modified }));
@@ -169,6 +169,8 @@ export default function Assistant() {
         spaces: (spaces?.children ?? []).slice(0, 40).map((c) => ({ name: c.name, size: c.size })),
         disk: disk ? { total: disk.total, free: disk.free } : undefined,
         largeFiles: await getLargeFiles(),
+        // names, sizes and dates only, so it can point at big apps nobody opens
+        apps: await api.installedApps().then((list) => list.map((a) => ({ name: a.name, size: a.size, lastUsed: a.lastUsed })), () => undefined),
       };
       const advice = await api.askAi(q, context);
       push({ role: 'ai', advice });

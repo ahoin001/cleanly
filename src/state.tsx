@@ -13,7 +13,7 @@ import { api } from './api';
 import { sum } from './lib/format';
 
 export type Screen =
-  | 'scan' | 'cleanup' | 'protection' | 'speed' | 'apps'
+  | 'scan' | 'cleanup' | 'protection' | 'speed' | 'apps' | 'history'
   | 'spaces' | 'large' | 'dupes' | 'assistant'
   | 'support' | 'feedback' | 'settings';
 
@@ -62,10 +62,12 @@ interface Store {
   smartScan: () => Promise<void>;
   /** (re)measures a root; no argument = the home folder */
   scanSpaces: (root?: string) => Promise<void>;
-  cleanJunk: (ids: string[]) => Promise<CleanResult | null>;
+  cleanJunk: (ids: string[], skipItems?: string[]) => Promise<CleanResult | null>;
   /** reloads the system disk and the drive list */
   refreshDisk: () => Promise<void>;
   updateSettings: (patch: Partial<Omit<Settings, 'hasClaudeKey' | 'hasOpenAiKey'>>) => Promise<void>;
+  /** adds a folder or file to the "never touch" list */
+  neverTouch: (path: string) => Promise<void>;
   setApiKey: (provider: AiProvider, key: string | null) => Promise<void>;
 
   toasts: Toast[];
@@ -104,7 +106,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const toast = useCallback((text: string, kind: Toast['kind'] = 'ok') => {
     const id = Date.now() + Math.random();
-    setToasts((t) => [...t, { id, text, kind }]);
+    // stopping a scan on purpose is not an error
+    setToasts((t) => [...t, { id, text, kind: text === 'Scan cancelled' ? 'ok' : kind }]);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3800);
   }, []);
 
@@ -171,15 +174,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [refreshDisk, scanSpaces, toast]);
 
   const cleanJunk = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], skipItems?: string[]) => {
       if (!ids.length) return null;
       setCleaning(true);
       try {
-        const result = await api.cleanJunk(ids);
+        const result = await api.cleanJunk(ids, skipItems);
         setLastClean(result);
         setCleanPulse((n) => n + 1);
         setLastCleanAt(Date.now());
-        setJunk((prev) => (prev ? prev.map((c) => (ids.includes(c.id) ? { ...c, size: 0, count: 0 } : c)) : prev));
+        // Measure again instead of assuming it worked: locked or protected files are still there.
+        const fresh = await api.scanJunk().catch(() => null);
+        setJunk((prev) => {
+          if (!fresh) return prev ? prev.map((c) => (ids.includes(c.id) ? { ...c, size: 0, count: 0 } : c)) : prev;
+          const seen = new Set(fresh.map((c) => c.id));
+          return [...fresh, ...(prev ?? []).filter((c) => !seen.has(c.id)).map((c) => ({ ...c, size: 0, count: 0 }))];
+        });
         await refreshDisk();
         return result;
       } catch (e) {
@@ -197,6 +206,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSettingsState(await api.setSettings(patch));
   }, []);
 
+  const neverTouch = useCallback(
+    async (path: string) => {
+      try {
+        const current = (await api.getSettings()).exclusions ?? [];
+        if (!current.some((p) => p.toLowerCase() === path.toLowerCase())) {
+          setSettingsState(await api.setSettings({ exclusions: [...current, path] }));
+        }
+        toast('Added to your "never touch" list. Change it in Settings');
+      } catch (e) {
+        toast(e instanceof Error ? e.message : 'Could not save that', 'err');
+      }
+    },
+    [toast],
+  );
+
   const setApiKey = useCallback<Store['setApiKey']>(async (provider, key) => {
     setSettingsState(await api.setApiKey(provider, key));
   }, []);
@@ -205,8 +229,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const off = api.onProgress(setProgress);
     api.system().then(setSystem).catch(() => undefined);
     api.getSettings().then(setSettingsState).catch(() => undefined);
+    // the background check runs about 20 seconds after launch; say so once if it found something
+    const updateTimer = window.setTimeout(() => {
+      api.updateState().then(
+        (u) => u.status === 'available' && toast(`Cleanly ${u.version} is available. Open Settings to update.`),
+        () => undefined,
+      );
+    }, 45_000);
     void smartScan();
-    return off;
+    return () => {
+      window.clearTimeout(updateTimer);
+      off();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [smartScan]);
 
   // live-follow the OS while the appearance is 'system'
@@ -257,6 +292,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     cleanJunk,
     refreshDisk,
     updateSettings,
+    neverTouch,
     setApiKey,
     toasts,
     toast,

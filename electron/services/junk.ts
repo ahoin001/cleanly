@@ -1,11 +1,16 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promises as fsp, type Dirent } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CleanResult, IconName, JunkCategory, ScanProgress } from '../../shared/types';
+import type { CleanResult, IconName, JunkCategory, JunkItem, ScanProgress } from '../../shared/types';
+import { stopIfCancelled } from './cancel';
+import { exclusionList, holdsExcluded, isExcluded } from './exclusions';
+import { CACHE_FINDER_SKIP, isCacheDirName } from './logic/cacheNames';
 import { deleteCacheEntry, isSafeUserPath, trashPaths } from './trash';
 import {
   DAY_MS,
+  dirSize,
   displayPath,
   isInside,
   isRealDir,
@@ -32,7 +37,9 @@ interface Def {
   description: string;
   icon: IconName;
   safe: boolean;
-  kind: 'cache' | 'downloads' | 'recycle';
+  /** entries = whole folders found by a search, each removed on its own */
+  kind: 'cache' | 'downloads' | 'recycle' | 'entries';
+  entries?: (signal?: AbortSignal) => Promise<string[]>;
   roots?: () => Promise<Root[]>;
   /** Keep files modified after this moment (fresh temp files may belong to running apps). */
   keepNewerThanMs?: number;
@@ -206,19 +213,9 @@ function winDefs(): Def[] {
         ]),
     },
     {
-      id: 'win-update',
-      name: 'Windows Update downloads',
-      description: 'Update installers Windows already used. Removing them needs admin rights.',
-      icon: 'history',
-      safe: false,
-      kind: 'cache',
-      adminNote: 'Windows Update files need admin rights, so they were skipped',
-      roots: () => dirs([path.join(winDir, 'SoftwareDistribution', 'Download')]),
-    },
-    {
       id: 'dev-cache',
       name: 'Developer caches',
-      description: 'npm, pip, Yarn, pnpm and Gradle caches. The next install downloads packages again.',
+      description: 'npm, pip, Yarn, pnpm, Gradle, NuGet, Cargo and Go caches. The next install downloads packages again.',
       icon: 'code',
       safe: false,
       kind: 'cache',
@@ -231,8 +228,31 @@ function winDefs(): Def[] {
           path.join(L, 'pnpm', 'store'),
           path.join(L, 'pnpm-store'),
           path.join(home(), '.gradle', 'caches'),
+          ...sharedDevCaches(),
+          path.join(L, 'NuGet', 'v3-cache'),
         ]),
     },
+    {
+      id: 'gfx-cache',
+      name: 'Graphics & shader caches',
+      description: 'Compiled shaders from games and apps. They are rebuilt on the next launch, which may stutter briefly.',
+      icon: 'game',
+      safe: true,
+      kind: 'cache',
+      roots: () =>
+        dirs([
+          path.join(L, 'D3DSCache'),
+          path.join(L, 'NVIDIA', 'DXCache'),
+          path.join(L, 'NVIDIA', 'GLCache'),
+          path.join(L, 'AMD', 'DxCache'),
+          path.join(L, 'AMD', 'DxcCache'),
+          path.join(L, 'AMD', 'GLCache'),
+          path.join(L, 'AMD', 'VkCache'),
+          path.join(L, 'Intel', 'ShaderCache'),
+        ]),
+    },
+    otherCachesDef(() => [L, R]),
+    staleProjectsDef(),
     {
       id: 'recycle-bin',
       name: 'Recycle Bin',
@@ -329,7 +349,7 @@ function macDefs(): Def[] {
     {
       id: 'dev-cache',
       name: 'Developer caches',
-      description: 'npm, Yarn, pnpm and pip caches. The next install downloads packages again.',
+      description: 'npm, Yarn, pnpm, pip, Gradle, NuGet, Cargo and Go caches. The next install downloads packages again.',
       icon: 'code',
       safe: false,
       kind: 'cache',
@@ -341,8 +361,11 @@ function macDefs(): Def[] {
           lib('Caches', 'pnpm'),
           lib('Caches', 'pip'),
           path.join(home(), '.gradle', 'caches'),
+          ...sharedDevCaches(),
         ]),
     },
+    otherCachesDef(() => [lib('Application Support')]),
+    staleProjectsDef(),
     {
       id: 'trash',
       name: 'Trash',
@@ -367,6 +390,8 @@ function linuxDefs(): Def[] {
       kind: 'cache',
       roots: () => dirs([path.join(home(), '.cache')]),
     },
+    otherCachesDef(() => [path.join(home(), '.config')]),
+    staleProjectsDef(),
     {
       id: 'trash',
       name: 'Trash',
@@ -379,6 +404,129 @@ function linuxDefs(): Def[] {
     },
     oldDownloadsDef('Trash'),
   ];
+}
+
+/** Package caches that live in the same place on every system. */
+const sharedDevCaches = () => [
+  path.join(home(), '.nuget', 'packages'),
+  path.join(home(), '.cargo', 'registry', 'cache'),
+  path.join(home(), 'go', 'pkg', 'mod', 'cache', 'download'),
+];
+
+/**
+ * Cache folders found by name inside app data, for the many apps no named category knows.
+ * Whatever another category already covers is left to that category.
+ */
+function otherCachesDef(bases: () => string[]): Def {
+  const def: Def = {
+    id: 'other-app-cache',
+    name: 'Other app caches',
+    description: 'Cache folders found inside the data of your other apps. Open the list and untick any app you would rather leave alone.',
+    icon: 'layers',
+    safe: false,
+    kind: 'cache',
+    roots: async () => {
+      const taken: string[] = [];
+      for (const other of platformDefs()) {
+        if (other.id === def.id || !other.roots) continue;
+        for (const r of await other.roots().catch(() => [])) taken.push(r.path);
+      }
+      const found: string[] = [];
+      let visited = 0;
+      const look = async (dir: string, depth: number, parent?: string): Promise<void> => {
+        if (visited++ > 30_000) return;
+        let list: Dirent[];
+        try {
+          list = await fsp.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const d of list) {
+          if (!d.isDirectory()) continue;
+          if (depth === 1 && CACHE_FINDER_SKIP.has(lower(d.name))) continue;
+          const full = path.join(dir, d.name);
+          if (taken.some((t) => samePath(t, full) || isInside(t, full))) continue;
+          // an app's own top folder is never a cache, whatever it is called
+          if (depth > 1 && isCacheDirName(d.name, parent)) {
+            if (!taken.some((t) => isInside(full, t))) found.push(full);
+          } else if (depth < 4) await look(full, depth + 1, d.name);
+        }
+      };
+      for (const base of bases()) await look(base, 1);
+      return dirs(found);
+    },
+  };
+  return def;
+}
+
+const STALE_PROJECT_MS = 90 * DAY_MS;
+const PROJECT_SKIP = /^(appdata|library|windows|program files|program files \(x86\)|programdata|applications|onedrive.*|dropbox|google drive|icloud drive|\$recycle\.bin)$/i;
+/** Folder name -> a file next to it that proves it is build output and not something the user named that way. */
+const REBUILDABLE: Record<string, string[]> = {
+  node_modules: ['package.json'],
+  target: ['Cargo.toml', 'pom.xml'],
+  '.venv': ['pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'],
+  venv: ['pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'],
+  '.next': ['package.json'],
+  '.gradle': ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'],
+};
+
+/** Dependency and build folders of projects nobody has touched for 90+ days. */
+async function findStaleProjectDirs(signal?: AbortSignal): Promise<string[]> {
+  const cutoff = Date.now() - STALE_PROJECT_MS;
+  const never = await exclusionList();
+  const found: string[] = [];
+  let visited = 0;
+  const look = async (dir: string, depth: number): Promise<void> => {
+    if (signal?.aborted || visited++ > 60_000 || found.length >= 300) return;
+    let list: Dirent[];
+    try {
+      list = await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const files = new Set(list.filter((d) => d.isFile()).map((d) => d.name));
+    const rebuildable = list.filter((d) => d.isDirectory() && REBUILDABLE[d.name]?.some((proof) => files.has(proof)));
+    if (rebuildable.length > 0) {
+      // the project's own files say when it was last worked on; the build folders themselves do not count
+      let newest = 0;
+      for (const d of list) {
+        if (rebuildable.includes(d)) continue;
+        try {
+          const st = await fsp.lstat(path.join(dir, d.name));
+          newest = Math.max(newest, st.mtimeMs);
+        } catch {
+          // unreadable entries say nothing
+        }
+      }
+      if (newest > 0 && newest < cutoff) {
+        for (const d of rebuildable) {
+          const full = path.join(dir, d.name);
+          if (isSafeUserPath(full) && !isExcluded(full, never) && !holdsExcluded(full, never)) found.push(full);
+        }
+      }
+      return;
+    }
+    if (depth >= 6) return;
+    for (const d of list) {
+      if (!d.isDirectory() || d.name.startsWith('.') || (depth === 1 && PROJECT_SKIP.test(d.name))) continue;
+      await look(path.join(dir, d.name), depth + 1);
+    }
+  };
+  await look(home(), 1);
+  return found;
+}
+
+function staleProjectsDef(): Def {
+  return {
+    id: 'stale-projects',
+    name: 'Old project build folders',
+    description: 'node_modules, virtual environments and build output in projects untouched for 90+ days. Your code stays; the next install or build recreates them.',
+    icon: 'code',
+    safe: false,
+    kind: 'entries',
+    entries: findStaleProjectDirs,
+  };
 }
 
 function oldDownloadsDef(binName: string): Def {
@@ -405,18 +553,23 @@ interface Measured {
   size: number;
   count: number;
   locations: string[];
+  items: JunkItem[];
 }
 
+/** Stable id of one location inside a category, so the interface can ask to skip it. */
+const itemId = (defId: string, p: string) => `${defId}|${createHash('sha1').update(lower(path.resolve(p))).digest('hex').slice(0, 16)}`;
+
 /** Sizes what a clean would remove: every entry inside each root, minus excluded and too-fresh files. */
-async function measureCache(def: Def, roots: Root[], onTick: (current: string) => void): Promise<Measured> {
+async function measureCache(def: Def, roots: Root[], onTick: (current: string) => void, signal?: AbortSignal): Promise<Measured> {
   const cutoff = def.keepNewerThanMs ? Date.now() - def.keepNewerThanMs : undefined;
-  const out: Measured = { size: 0, count: 0, locations: [] };
+  const out: Measured = { size: 0, count: 0, locations: [], items: [] };
   for (const root of roots) {
     const excluded = new Set((root.exclude ?? []).map(lower));
     const entries = new Set<string>();
     let bytes = 0;
     const top = (p: string) => lower(path.relative(root.path, p).split(path.sep)[0]);
     await walk(root.path, {
+      signal,
       maxEntries: SCAN_CAP,
       skipDir: (_p, name, depth) => depth === 1 && excluded.has(lower(name)),
       onDir: (p, depth) => {
@@ -426,7 +579,7 @@ async function measureCache(def: Def, roots: Root[], onTick: (current: string) =
         if (f.depth === 1 && excluded.has(lower(f.name))) return;
         // Same freshness rule as deleteCacheEntry, so the size shown matches what a clean removes.
         if (cutoff !== undefined && newest(f) >= cutoff) return;
-        bytes += f.size;
+        bytes += f.onDisk;
         entries.add(top(f.path));
       },
       onTick: (_n, current) => onTick(current),
@@ -435,6 +588,7 @@ async function measureCache(def: Def, roots: Root[], onTick: (current: string) =
       out.size += bytes;
       out.count += entries.size;
       out.locations.push(displayPath(root.path));
+      out.items.push({ id: itemId(def.id, root.path), label: displayPath(root.path), size: bytes });
     }
   }
   return out;
@@ -445,10 +599,11 @@ const touched = (f: { mtimeMs: number; birthtimeMs: number; atimeMs: number }) =
   Math.max(f.mtimeMs, f.birthtimeMs || 0, f.atimeMs || 0);
 
 /** Top-level entries of Downloads whose content was all last touched 90+ days ago. */
-async function findOldDownloads(): Promise<{ paths: string[]; size: number; folder: string }> {
+async function findOldDownloads(): Promise<{ paths: string[]; size: number; folder: string; sizes: Map<string, number> }> {
   const folder = knownFolder('downloads');
   const cutoff = Date.now() - OLD_DOWNLOAD_MS;
-  const result = { paths: [] as string[], size: 0, folder };
+  const sizes = new Map<string, number>();
+  const result = { paths: [] as string[], size: 0, folder, sizes };
   let list: Dirent[];
   try {
     list = await fsp.readdir(folder, { withFileTypes: true });
@@ -465,6 +620,7 @@ async function findOldDownloads(): Promise<{ paths: string[]; size: number; fold
         if (touched(st) < cutoff) {
           result.paths.push(p);
           result.size += st.size;
+          sizes.set(p, st.size);
         }
         return;
       }
@@ -476,7 +632,7 @@ async function findOldDownloads(): Promise<{ paths: string[]; size: number; fold
         signal: ctrl.signal,
         maxEntries: 200_000,
         onFile: (f) => {
-          size += f.size;
+          size += f.onDisk;
           if (touched(f) >= cutoff) {
             fresh = true;
             ctrl.abort();
@@ -488,12 +644,20 @@ async function findOldDownloads(): Promise<{ paths: string[]; size: number; fold
       if (!fresh) {
         result.paths.push(p);
         result.size += size;
+        sizes.set(p, size);
       }
     } catch {
       // unreadable: leave it alone
     }
   });
-  result.paths = result.paths.filter((p) => isSafeUserPath(p));
+  const never = await exclusionList();
+  const kept = new Set(result.paths.filter((p) => isSafeUserPath(p) && !isExcluded(p, never) && !holdsExcluded(p, never)));
+  if (kept.size !== result.paths.length) {
+    // sizes were summed per entry above; recount for what is left
+    result.size = 0;
+    for (const p of kept) result.size += sizes.get(p) ?? 0;
+  }
+  result.paths = [...kept];
   return result;
 }
 
@@ -531,24 +695,42 @@ async function measureRecycleBin(): Promise<{ count: number; size: number }> {
   }
 }
 
-async function measure(def: Def, onTick: (current: string) => void): Promise<Measured> {
+/** A def's roots minus anything on the "never touch" list. A root that holds an excluded path is left alone whole. */
+async function activeRoots(def: Def): Promise<Root[]> {
+  const roots = (await def.roots?.()) ?? [];
+  const never = await exclusionList();
+  if (never.length === 0) return roots;
+  return roots.filter((r) => !isExcluded(r.path, never) && !holdsExcluded(r.path, never));
+}
+
+async function measure(def: Def, onTick: (current: string) => void, signal?: AbortSignal): Promise<Measured> {
   if (def.kind === 'recycle') {
     const r = await measureRecycleBin();
-    return { size: r.size, count: r.count, locations: ['Recycle Bin'] };
+    return { size: r.size, count: r.count, locations: ['Recycle Bin'], items: [] };
   }
   if (def.kind === 'downloads') {
     const r = await findOldDownloads();
-    return { size: r.size, count: r.paths.length, locations: r.paths.length ? [displayPath(r.folder)] : [] };
+    const items = r.paths.map((p) => ({ id: itemId(def.id, p), label: displayPath(p), size: r.sizes.get(p) ?? 0 }));
+    return { size: r.size, count: r.paths.length, locations: r.paths.length ? [displayPath(r.folder)] : [], items };
   }
-  const roots = (await def.roots?.()) ?? [];
-  return measureCache(def, roots, onTick);
+  if (def.kind === 'entries') {
+    const paths = (await def.entries?.(signal)) ?? [];
+    const items: JunkItem[] = [];
+    await mapLimit(paths, 3, async (p) => {
+      const size = await dirSize(p, { maxEntries: 400_000, signal, onTick: (_n, current) => onTick(current) });
+      if (size > 0) items.push({ id: itemId(def.id, p), label: displayPath(p), size });
+    });
+    return { size: items.reduce((n, i) => n + i.size, 0), count: items.length, locations: [...new Set(paths.map((p) => displayPath(path.dirname(p))))], items };
+  }
+  return measureCache(def, await activeRoots(def), onTick, signal);
 }
 
-export async function scanJunk(progress: Progress): Promise<JunkCategory[]> {
+export async function scanJunk(progress: Progress, signal?: AbortSignal): Promise<JunkCategory[]> {
   const defs = platformDefs();
   const found: JunkCategory[] = [];
   for (let i = 0; i < defs.length; i++) {
     const def = defs[i];
+    stopIfCancelled(signal);
     progress({ task: 'junk', phase: def.name, done: i, total: defs.length });
     let last = 0;
     const onTick = (current: string) => {
@@ -558,7 +740,7 @@ export async function scanJunk(progress: Progress): Promise<JunkCategory[]> {
       progress({ task: 'junk', phase: def.name, done: i, total: defs.length, current: displayPath(current) });
     };
     try {
-      const m = await measure(def, onTick);
+      const m = await measure(def, onTick, signal);
       if (m.size <= 0) continue;
       found.push({
         id: def.id,
@@ -569,6 +751,7 @@ export async function scanJunk(progress: Progress): Promise<JunkCategory[]> {
         count: m.count,
         locations: m.locations.slice(0, 24),
         safe: def.safe,
+        items: m.items.sort((a, b) => b.size - a.size).slice(0, 400),
       });
     } catch {
       // a category that cannot be measured is simply not offered
@@ -586,8 +769,8 @@ interface Tally {
   refused: number;
 }
 
-async function cleanCache(def: Def, tally: Tally): Promise<void> {
-  const roots = (await def.roots?.()) ?? [];
+async function cleanCache(def: Def, tally: Tally, skip: Set<string>): Promise<void> {
+  const roots = (await activeRoots(def)).filter((r) => !skip.has(itemId(def.id, r.path)));
   const modifiedBefore = def.keepNewerThanMs ? Date.now() - def.keepNewerThanMs : undefined;
   for (const root of roots) {
     const excluded = new Set((root.exclude ?? []).map(lower));
@@ -628,14 +811,16 @@ async function emptyRecycleBin(): Promise<{ freed: number; removed: number; ok: 
 const fmt = (n: number) => n.toLocaleString('en-US');
 
 /** Cleans the chosen categories. Locations are always re-derived here; the renderer only sends ids. */
-export async function cleanJunk(ids: unknown, progress: Progress): Promise<CleanResult> {
+export async function cleanJunk(ids: unknown, progress: Progress, skipItems?: unknown): Promise<CleanResult> {
+  // locations the user unticked inside a category
+  const skip = new Set(Array.isArray(skipItems) ? skipItems.filter((x): x is string => typeof x === 'string').slice(0, 5000) : []);
   const wanted = new Set(Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : []);
   // Old downloads go to the bin, so they must run after the bin is emptied or they would be erased for good.
   const binFirst = (d: Def) => (d.kind === 'downloads' ? 1 : 0);
   const defs = platformDefs()
     .filter((d) => wanted.has(d.id))
     .sort((a, b) => binFirst(a) - binFirst(b));
-  const result: CleanResult = { freed: 0, removed: 0, failed: 0, skipped: [] };
+  const result: CleanResult = { freed: 0, trashed: 0, removed: 0, failed: 0, skipped: [] };
   let locked = 0;
   let refused = 0;
   let deniedOther = 0;
@@ -656,8 +841,9 @@ export async function cleanJunk(ids: unknown, progress: Progress): Promise<Clean
       }
       if (def.kind === 'downloads') {
         const { paths } = await findOldDownloads();
-        const r = await trashPaths(paths);
-        result.freed += r.freed;
+        const r = await trashPaths(paths.filter((p) => !skip.has(itemId(def.id, p))));
+        // still on the disk until the bin is emptied, so not counted as freed
+        result.trashed += r.trashed;
         result.removed += r.removed;
         result.failed += r.failed;
         result.skipped.push(...r.skipped.map((s) => `Old downloads: ${s}`));
@@ -665,7 +851,18 @@ export async function cleanJunk(ids: unknown, progress: Progress): Promise<Clean
         continue;
       }
       const tally: Tally = { freed: 0, removed: 0, locked: 0, denied: 0, refused: 0 };
-      await cleanCache(def, tally);
+      if (def.kind === 'entries') {
+        // found again here, never taken from the interface
+        for (const p of (await def.entries?.()) ?? []) {
+          if (skip.has(itemId(def.id, p))) continue;
+          const r = await deleteCacheEntry(p, path.dirname(p));
+          tally.freed += r.freed;
+          tally.removed += r.removed;
+          tally.locked += r.locked;
+          tally.denied += r.denied;
+          if (r.refused) tally.refused++;
+        }
+      } else await cleanCache(def, tally, skip);
       result.freed += tally.freed;
       result.removed += tally.removed;
       result.failed += tally.locked + tally.denied;

@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CleanResult } from '../../shared/types';
 import { dataDriveMounts } from './disk';
-import { dirSize, isInside, knownFolders, mapLimit, samePath, walk } from './walk';
+import { exclusionList, holdsExcluded, isExcluded } from './exclusions';
+import { dirSize, isInside, knownFolders, mapLimit, onDiskSize, samePath, walk } from './walk';
 
 const isWin = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
@@ -164,11 +165,20 @@ async function resolveSafe(p: string, drives: Drives): Promise<Verdict> {
   }
 }
 
+async function isOnlineOnly(p: string): Promise<boolean> {
+  try {
+    const st = await fsp.lstat(p);
+    return st.isFile() && st.size > 0 && onDiskSize(st) === 0;
+  } catch {
+    return false;
+  }
+}
+
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 
 /** Moves the user's own files to the system Trash so they can be restored. */
 export async function trashPaths(paths: unknown): Promise<CleanResult> {
-  const result: CleanResult = { freed: 0, removed: 0, failed: 0, skipped: [] };
+  const result: CleanResult = { freed: 0, trashed: 0, removed: 0, failed: 0, skipped: [] };
   if (!Array.isArray(paths)) return result;
 
   const unique: string[] = [];
@@ -180,13 +190,19 @@ export async function trashPaths(paths: unknown): Promise<CleanResult> {
   let gone = 0;
   let locked = 0;
   let errors = 0;
+  let excluded = 0;
+  let online = 0;
 
+  const never = unique.length > 0 ? await exclusionList() : [];
   const drives = unique.length > 0 ? await dataDrives() : { lexical: [], real: [] };
   const allowed: string[] = [];
   for (const p of unique) {
     const verdict = await resolveSafe(p, drives);
     if (verdict.kind === 'gone') gone++;
     else if (verdict.kind === 'blocked') blocked++;
+    else if (isExcluded(verdict.real, never) || isExcluded(p, never) || holdsExcluded(verdict.real, never)) excluded++;
+    // An online-only cloud file takes no space here; trashing it would delete it from the cloud on every device.
+    else if (await isOnlineOnly(verdict.real)) online++;
     // Trash exactly the canonical path that passed the guard; two spellings of one file collapse here.
     else if (!allowed.some((a) => samePath(a, verdict.real))) allowed.push(verdict.real);
   }
@@ -199,7 +215,7 @@ export async function trashPaths(paths: unknown): Promise<CleanResult> {
       // Electron aborts (instead of deleting for good) when Windows cannot recycle an item,
       // e.g. it is bigger than the Recycle Bin or the bin is turned off; that lands in `errors`.
       await shell.trashItem(p);
-      result.freed += size;
+      result.trashed += size;
       result.removed++;
     } catch (err) {
       const msg = String((err as Error)?.message ?? err).toLowerCase();
@@ -208,7 +224,9 @@ export async function trashPaths(paths: unknown): Promise<CleanResult> {
     }
   }
 
-  result.failed = blocked + locked + errors;
+  result.failed = blocked + locked + errors + excluded + online;
+  if (online) result.skipped.push(`${plural(online, 'online-only cloud file', 'online-only cloud files')} left alone: they take no space on this computer`);
+  if (excluded) result.skipped.push(`${plural(excluded, 'item is', 'items are')} on your "never touch" list`);
   if (locked) result.skipped.push(`${plural(locked, 'item is', 'items are')} in use`);
   if (blocked) result.skipped.push(`${plural(blocked, 'item', 'items')} blocked for safety`);
   if (errors) result.skipped.push(`${plural(errors, 'item', 'items')} could not be moved to the Trash`);

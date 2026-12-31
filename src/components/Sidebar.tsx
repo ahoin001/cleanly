@@ -10,6 +10,7 @@ const MAIN: { id: Screen; label: string; icon: IconName }[] = [
   { id: 'protection', label: 'Protection', icon: 'shield' },
   { id: 'speed', label: 'Speed', icon: 'gauge' },
   { id: 'apps', label: 'Applications', icon: 'apps' },
+  { id: 'history', label: 'History', icon: 'history' },
 ];
 const FILES: { id: Screen; label: string; icon: IconName }[] = [
   { id: 'spaces', label: 'Space Map', icon: 'bubbles' },

@@ -301,3 +301,49 @@
 :root[data-theme='dark'] .fx-radio:hover { border-color: rgba(255, 255, 255, 0.45); }
 :root[data-theme='dark'] .fx-radio:checked { border-color: transparent; background: linear-gradient(135deg, #3fd6a0, #5fc6ff); }
 :root[data-theme='dark'] .fx-fate.keep { color: #6fe3b8; }
+
+/* Cleanup: the places inside a category */
+.fx-cat { display: flex; flex-direction: column; }
+.fx-cat + .fx-cat { border-top: 1px solid var(--line, rgba(15, 18, 24, 0.06)); }
+.fx-places { gap: 4px; font-size: 12px; white-space: nowrap; }
+.fx-places .ic { width: 12px; height: 12px; transition: transform 0.2s var(--ease); }
+.fx-items { display: flex; flex-direction: column; margin: 0 14px 12px 58px; padding: 6px; border-radius: 14px; background: rgba(109, 123, 255, 0.05); animation: rise 0.25s var(--ease) both; max-height: 300px; overflow-y: auto; }
+.fx-item { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 9px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; }
+.fx-item:hover { background: rgba(109, 123, 255, 0.07); }
+.fx-item .mono { flex: 1; min-width: 0; font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-item .size { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink); }
+.fx-item .check { width: 17px; height: 17px; border-radius: 6px; }
+.fx-item.muted { cursor: default; color: var(--ink-3); }
+:root[data-theme='dark'] .fx-cat + .fx-cat { border-top-color: rgba(255, 255, 255, 0.06); }
+:root[data-theme='dark'] .fx-items { background: rgba(255, 255, 255, 0.04); }
+:root[data-theme='dark'] .fx-item:hover { background: rgba(255, 255, 255, 0.06); }
+@media (prefers-reduced-motion: reduce) { .fx-items { animation: none; } }
+
+/* Space Map and Large Files: what you can do with a row, and advice for well-known folders */
+.fx-actions { display: flex; flex-direction: column; gap: 8px; margin: 2px 6px 8px; padding: 10px 12px; border-radius: 14px; background: rgba(109, 123, 255, 0.06); animation: rise 0.25s var(--ease) both; }
+.fx-actions p { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--ink-2); }
+.fx-actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); }
+.fx-actions-row .grow { flex: 1; min-width: 140px; }
+.fx-advice.keep { background: rgba(214, 51, 79, 0.07); }
+.fx-advice.safe { background: rgba(31, 191, 143, 0.1); }
+.fx-app-link { display: inline-flex; align-items: center; gap: 5px; }
+:root[data-theme='dark'] .fx-actions { background: rgba(255, 255, 255, 0.05); }
+:root[data-theme='dark'] .fx-advice.keep { background: rgba(255, 93, 120, 0.1); }
+:root[data-theme='dark'] .fx-advice.safe { background: rgba(48, 209, 88, 0.1); }
+@media (prefers-reduced-motion: reduce) { .fx-actions { animation: none; } }
+
+.fx-chip .ic { width: 13px; height: 13px; }
+
+.fx-nocheck { width: 20px; flex: none; }
+
+/* Space Map: what grew since an earlier map */
+.fx-grew { display: flex; flex-direction: column; gap: 2px; margin: 0 0 10px; padding: 10px 8px 6px; border-radius: 14px; background: rgba(255, 181, 71, 0.12); animation: rise 0.3s var(--ease) both; }
+.fx-grew-head { display: flex; align-items: center; gap: 6px; padding: 0 6px 4px; font-size: 12px; font-weight: 650; color: var(--ink-2); }
+.fx-grew-head .ic { width: 15px; height: 15px; }
+.fx-grew-row { display: flex; align-items: center; gap: 10px; padding: 6px; border: 0; border-radius: 9px; background: none; font: inherit; font-size: 12.5px; color: var(--ink-2); text-align: left; cursor: pointer; }
+.fx-grew-row:hover, .fx-grew-row:focus-visible { background: rgba(255, 255, 255, 0.6); }
+.fx-grew-row .grow { flex: 1; min-width: 0; font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-grew-row b { font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+:root[data-theme='dark'] .fx-grew { background: rgba(255, 181, 71, 0.1); }
+:root[data-theme='dark'] .fx-grew-row:hover, :root[data-theme='dark'] .fx-grew-row:focus-visible { background: rgba(255, 255, 255, 0.07); }
+@media (prefers-reduced-motion: reduce) { .fx-grew { animation: none; } }

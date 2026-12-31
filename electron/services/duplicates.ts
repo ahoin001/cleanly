@@ -1,10 +1,14 @@
 import { app } from 'electron';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { DuplicateGroup, ScanProgress } from '../../shared/types';
+import { stopIfCancelled } from './cancel';
+import { localOnly } from './cloud';
+import { dataDriveMounts } from './disk';
+import { exclusionList, isExcluded } from './exclusions';
+import { getSettings } from './settings';
 
 type Progress = (p: ScanProgress) => void;
 
@@ -14,7 +18,7 @@ interface Entry {
   modified: number;
 }
 
-const MIN_SIZE = 1024 * 1024;
+const MB = 1024 * 1024;
 const EDGE = 64 * 1024;
 const MAX_FILES = 400_000;
 const MAX_GROUPS = 200;
@@ -24,10 +28,10 @@ const MAX_GROUPS = 200;
 const SKIP_DIRS = new Set(['node_modules', '$recycle.bin', 'system volume information', '__pycache__', 'bower_components']);
 const PACKAGE_EXT = /\.(app|photoslibrary|photolibrary|musiclibrary|tvlibrary|imovielibrary|fcpbundle|logicx|band|aplibrary|lrdata|lrlibrary|bundle|framework|plugin|kext|xcodeproj|xcworkspace|pkg|mpkg|sparsebundle|rtfd|pages|numbers|key|vmwarevm|pvm|utm)$/i;
 
-function scanRoots(): string[] {
+function scanRoots(extra: string[] = []): string[] {
   const home = os.homedir();
   const names = ['Desktop', 'Documents', 'Downloads', 'Pictures', process.platform === 'darwin' ? 'Movies' : 'Videos', 'Music'];
-  const candidates = names.map((n) => path.join(home, n));
+  const candidates = [...names.map((n) => path.join(home, n)), ...extra];
   // Windows folders are often redirected (e.g. into OneDrive); Electron knows the real locations.
   for (const key of ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music'] as const) {
     try {
@@ -52,7 +56,10 @@ function throttle(progress: Progress): Progress {
   };
 }
 
-async function walk(roots: string[], report: (seen: number, dir: string) => void): Promise<Entry[]> {
+/** Top-level folders of a data drive that hold the OS or installed apps: nothing there is the user's to dedupe. */
+const DRIVE_SKIP = /^(windows|windows\.old|program files|program files \(x86\)|programdata|recovery|system|library|private|usr|bin|sbin|opt|etc|var)$/i;
+
+async function walk(roots: string[], report: (seen: number, dir: string) => void, never: string[], minSize: number, drives: string[], signal?: AbortSignal): Promise<Entry[]> {
   const files: Entry[] = [];
   const seenInodes = new Set<string>();
   const queue: string[] = [];
@@ -73,7 +80,7 @@ async function walk(roots: string[], report: (seen: number, dir: string) => void
         resolve();
         return;
       }
-      while (active < 16 && queue.length > 0 && files.length < MAX_FILES) {
+      while (active < 16 && queue.length > 0 && files.length < MAX_FILES && !signal?.aborted) {
         const dir = queue.pop()!;
         active++;
         visit(dir).finally(() => {
@@ -81,7 +88,7 @@ async function walk(roots: string[], report: (seen: number, dir: string) => void
           pump();
         });
       }
-      if (files.length >= MAX_FILES && active === 0) resolve();
+      if ((files.length >= MAX_FILES || signal?.aborted) && active === 0) resolve();
     };
 
     const visit = async (dir: string) => {
@@ -93,8 +100,10 @@ async function walk(roots: string[], report: (seen: number, dir: string) => void
       }
       report(seen, dir);
       for (const name of names) {
-        if (name.startsWith('.')) continue;
+        if (name.startsWith('.') || name.startsWith('$')) continue;
+        if (DRIVE_SKIP.test(name) && drives.some((d) => path.resolve(d) === path.resolve(dir))) continue;
         const full = path.join(dir, name);
+        if (never.length > 0 && isExcluded(full, never)) continue;
         // bigint keeps NTFS 64-bit file ids exact; as plain numbers distinct files could share an id.
         let st: import('node:fs').BigIntStats;
         try {
@@ -111,7 +120,7 @@ async function walk(roots: string[], report: (seen: number, dir: string) => void
         if (!st.isFile()) continue;
         seen++;
         const size = Number(st.size);
-        if (size < MIN_SIZE) continue;
+        if (size < minSize) continue;
         // macOS iCloud "dataless" files have no local blocks; reading them would download them.
         if (process.platform === 'darwin' && st.blocks === 0n) continue;
         // Hard links, or one file reached through two scan roots, share storage: a second name is not a
@@ -128,53 +137,6 @@ async function walk(roots: string[], report: (seen: number, dir: string) => void
     pump();
   });
   return files;
-}
-
-/**
- * Cloud placeholders (OneDrive, Dropbox, iCloud for Windows) look like normal files but
- * reading them downloads the whole file. Windows marks them with recall/offline attributes.
- */
-function windowsLocalOnly(entries: Entry[]): Promise<Entry[]> {
-  if (process.platform !== 'win32' || entries.length === 0) return Promise.resolve(entries);
-  const script = [
-    '[Console]::InputEncoding = [Text.Encoding]::UTF8',
-    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
-    '$paths = [Console]::In.ReadToEnd() -split "`n"',
-    'foreach ($p in $paths) { if ($p) { try { [int][IO.File]::GetAttributes($p.TrimEnd("`r")) } catch { -1 } } }',
-  ].join('; ');
-  return new Promise((resolve) => {
-    let out = '';
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const attrs = out.split(/\r?\n/).filter((l) => l.trim() !== '').map(Number);
-      // If we cannot tell, skip everything rather than risk pulling files from the cloud.
-      if (!ok || attrs.length !== entries.length) {
-        resolve([]);
-        return;
-      }
-      const CLOUD = 0x1000 | 0x40000 | 0x400000; // OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
-      resolve(entries.filter((_, i) => attrs[i] >= 0 && (attrs[i] & CLOUD) === 0));
-    };
-    const child = spawn(path.join(process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
-    const timer = setTimeout(() => {
-      child.kill();
-      finish(false);
-    }, 60000);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (d: string) => {
-      out += d;
-    });
-    child.on('error', () => finish(false));
-    child.on('close', (code) => finish(code === 0));
-    child.stdin.on('error', () => undefined);
-    child.stdin.end(entries.map((e) => e.path).join('\n'), 'utf8');
-  });
 }
 
 async function partialHash(e: Entry): Promise<string | null> {
@@ -228,19 +190,30 @@ function groupBy<K>(entries: Entry[], keys: (K | null)[]): [K, Entry[]][] {
   return [...map.entries()].filter(([, g]) => g.length > 1);
 }
 
-export async function scanDuplicates(progress: Progress): Promise<DuplicateGroup[]> {
+export async function scanDuplicates(progress: Progress, signal?: AbortSignal): Promise<DuplicateGroup[]> {
   const send = throttle(progress);
   send({ task: 'dupes', phase: 'Looking for files', done: 0, total: 0 });
-  const files = await walk(scanRoots(), (seen, dir) =>
-    send({ task: 'dupes', phase: 'Looking for files', done: seen, total: 0, current: dir }));
+  const settings = await getSettings();
+  const drives = settings.dupeAllDrives ? await dataDriveMounts().catch(() => []) : [];
+  const files = await walk(
+    scanRoots([...settings.dupeFolders, ...drives]),
+    (seen, dir) => send({ task: 'dupes', phase: 'Looking for files', done: seen, total: 0, current: dir }),
+    await exclusionList(),
+    Math.max(1, settings.dupeMinMb) * MB,
+    drives,
+    signal,
+  );
+  stopIfCancelled(signal);
 
   // Only files sharing an exact size can be duplicates.
   const bySize = groupBy(files, files.map((f) => f.size));
-  const sizeCandidates = await windowsLocalOnly(bySize.flatMap(([, g]) => g));
+  // If Windows cannot tell us which files are local, skip everything rather than pull files from the cloud.
+  const sizeCandidates = (await localOnly(bySize.flatMap(([, g]) => g))) ?? [];
 
   let done = 0;
   const partialTotal = sizeCandidates.length;
   const partialKeys = await mapLimit(sizeCandidates, 6, async (e) => {
+    if (signal?.aborted) return null;
     const h = await partialHash(e);
     send({ task: 'dupes', phase: 'Comparing files', done: ++done, total: partialTotal, current: e.path });
     return h === null ? null : `${e.size}:${h}`;
@@ -249,12 +222,15 @@ export async function scanDuplicates(progress: Progress): Promise<DuplicateGroup
 
   const fullCandidates = partialGroups.flatMap(([, g]) => g);
   done = 0;
+  stopIfCancelled(signal);
   const fullKeys = await mapLimit(fullCandidates, 4, async (e) => {
+    if (signal?.aborted) return null;
     const h = await fullHash(e);
     send({ task: 'dupes', phase: 'Checking contents', done: ++done, total: fullCandidates.length, current: e.path });
     return h;
   });
 
+  stopIfCancelled(signal);
   // sha256 over the whole content: equal hashes with equal sizes are byte-identical files.
   const groups: DuplicateGroup[] = groupBy(fullCandidates, fullKeys).map(([hash, g]) => ({
     hash,

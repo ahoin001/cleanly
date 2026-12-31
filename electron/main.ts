@@ -1,5 +1,5 @@
 import './boot';
-import { app, BrowserWindow, ipcMain, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,16 +13,23 @@ import {
   type Theme,
 } from '../shared/types';
 import { askAi } from './services/ai';
-import { listApps, uninstallApp } from './services/apps';
+import { listApps } from './services/apps';
+import { cancelTask, isRunning, withTask } from './services/cancel';
 import { getDisk, listDisks } from './services/disk';
 import { getFileIcons } from './services/icons';
+import { addHistory, listHistory } from './services/history';
+import { startScheduler } from './services/scheduler';
+import { checkForUpdates, downloadUpdate, installUpdate, startUpdateChecks, updateState } from './services/updates';
+import { saveSnapshot, spaceGrowth } from './services/snapshots';
+import { openStorageSettings, runSystemTasks, systemTasks } from './services/systemCleanup';
+import { closeApp, openTrash, removeLeftovers, runUninstaller, scanLeftovers, scanOrphans, undoHistory, uninstallPlan } from './services/uninstall';
 import { scanDuplicates } from './services/duplicates';
 import { sendFeedback } from './services/feedback';
 import { cleanJunk, scanJunk } from './services/junk';
 import { scanLargeFiles } from './services/largeFiles';
 import { getProtection } from './services/protection';
 import { getSettings, setApiKey, setSettings } from './services/settings';
-import { scanSpaces } from './services/spaces';
+import { scanFolder, scanSpaces } from './services/spaces';
 import { listStartup, setStartup } from './services/startup';
 import { createTipCheckout, getTipsProfile } from './services/tips';
 import { trashPaths } from './services/trash';
@@ -106,19 +113,54 @@ const handlers: Handlers = {
   disk: () => getDisk(),
   disks: () => listDisks(),
   fileIcons: (paths) => getFileIcons(paths),
-  scanJunk: () => scanJunk(progress),
-  cleanJunk: (ids) => cleanJunk(ids, progress),
-  scanSpaces: (root) => scanSpaces(progress, root),
-  scanLargeFiles: (minBytes) => scanLargeFiles(minBytes, progress),
-  scanDuplicates: () => scanDuplicates(progress),
-  trashPaths: (paths) => trashPaths(paths),
+  scanJunk: () => withTask('junk', (signal) => scanJunk(progress, signal)),
+  cleanJunk: async (ids, skip) => {
+    const res = await cleanJunk(ids, progress, skip);
+    const n = Array.isArray(ids) ? ids.length : 0;
+    await addHistory({ kind: 'clean', title: `Cleanup of ${n} ${n === 1 ? 'category' : 'categories'}`, freed: res.freed, trashed: res.trashed, removed: res.removed, items: res.skipped });
+    return res;
+  },
+  scanSpaces: async (root) => {
+    const tree = await withTask('spaces', (signal) => scanSpaces(progress, root, signal));
+    await saveSnapshot(root, tree);
+    return tree;
+  },
+  spaceGrowth: (root) => spaceGrowth(root),
+  scanFolder: (dir) => withTask('spaces', (signal) => scanFolder(dir, progress, signal)),
+  scanLargeFiles: (minBytes) => withTask('large', (signal) => scanLargeFiles(minBytes, progress, signal)),
+  scanDuplicates: () => withTask('dupes', (signal) => scanDuplicates(progress, signal)),
+  trashPaths: async (paths) => {
+    const res = await trashPaths(paths);
+    const list = Array.isArray(paths) ? paths.filter((p): p is string => typeof p === 'string') : [];
+    await addHistory({ kind: 'trash', title: `${res.removed} ${res.removed === 1 ? 'item' : 'items'} moved to the Trash`, freed: 0, trashed: res.trashed, removed: res.removed, items: res.failed === 0 ? list : [] });
+    return res;
+  },
   revealPath: async (p) => {
     shell.showItemInFolder(revealablePath(p));
   },
   startupItems: () => listStartup(),
   setStartupItem: (id, enabled) => setStartup(id, enabled),
   installedApps: () => listApps(),
-  uninstallApp: (id) => uninstallApp(id),
+  uninstallPlan: (id) => uninstallPlan(id),
+  closeApp: (id) => closeApp(id),
+  runUninstaller: async (id) => {
+    const res = await runUninstaller(id, progress);
+    if (res.status === 'removed') await addHistory({ kind: 'uninstall', title: res.message, freed: 0, trashed: 0, removed: 1, items: [] });
+    return res;
+  },
+  scanLeftovers: (ids, mode) => withTask('leftovers', (signal) => scanLeftovers(ids, mode, progress, signal)),
+  removeLeftovers: (ids) => removeLeftovers(ids, progress),
+  scanOrphans: () => withTask('leftovers', (signal) => scanOrphans(progress, signal)),
+  systemTasks: () => systemTasks(),
+  runSystemTasks: (ids) => runSystemTasks(ids, progress),
+  openStorageSettings: () => openStorageSettings(),
+  history: () => listHistory(),
+  undoHistory: (id) => undoHistory(id),
+  openTrash: () => openTrash(),
+  updateState: async () => updateState(),
+  checkForUpdates: () => checkForUpdates(),
+  downloadUpdate: () => downloadUpdate(),
+  installUpdate: async () => installUpdate(),
   protection: () => getProtection(),
   getSettings: () => getSettings(),
   setSettings: async (patch) => {
@@ -137,6 +179,12 @@ const handlers: Handlers = {
   sendFeedback: (payload) => sendFeedback(payload, systemInfo()),
   openExternal: async (url) => {
     if (isSafeExternal(url)) await shell.openExternal(url);
+  },
+  cancelScan: async (task) => cancelTask(task),
+  pickFolder: async () => {
+    if (!win) return null;
+    const res = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Choose a folder' });
+    return res.canceled || !res.filePaths[0] ? null : res.filePaths[0];
   },
 };
 
@@ -210,6 +258,18 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.on('updated', syncChrome);
     registerIpc();
     createWindow();
+    startUpdateChecks();
+    startScheduler(
+      () => {
+        if (!win) createWindow();
+        else {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+        }
+      },
+      () => isRunning('junk'),
+    );
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });

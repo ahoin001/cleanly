@@ -8,6 +8,7 @@ import Assistant from './screens/Assistant';
 import Cleanup from './screens/Cleanup';
 import Duplicates from './screens/Duplicates';
 import Feedback from './screens/Feedback';
+import History from './screens/History';
 import LargeFiles from './screens/LargeFiles';
 import Protection from './screens/Protection';
 import Settings from './screens/Settings';
@@ -23,6 +24,7 @@ const SCREENS: Record<Screen, ComponentType> = {
   protection: Protection,
   speed: Speed,
   apps: Apps,
+  history: History,
   spaces: SpaceMap,
   large: LargeFiles,
   dupes: Duplicates,

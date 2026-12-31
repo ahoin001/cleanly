@@ -1,4 +1,4 @@
-import { promises as fsp, type Dirent, type Stats } from 'node:fs';
+import { promises as fsp, statSync, type Dirent, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
@@ -7,6 +7,8 @@ export interface WalkFile {
   path: string;
   name: string;
   size: number;
+  /** Bytes the file really occupies: 0 for an online-only cloud placeholder, otherwise `size`. */
+  onDisk: number;
   mtimeMs: number;
   atimeMs: number;
   birthtimeMs: number;
@@ -30,6 +32,7 @@ export interface WalkOptions {
 }
 
 export interface WalkStats {
+  /** bytes on this disk (online-only cloud files count as 0) */
   bytes: number;
   files: number;
   dirs: number;
@@ -46,6 +49,30 @@ interface Item {
 }
 
 const TICK_EVERY = 2000;
+const PLACEHOLDER_MIN = 64 * 1024;
+
+let blocksTrusted: boolean | null = null;
+/**
+ * A file with data but no allocated blocks is a cloud placeholder (OneDrive, iCloud, Dropbox "online-only").
+ * Checked once against our own executable, which is always local: if the OS reports no blocks even for it,
+ * block counts mean nothing here and every file counts at its full size.
+ */
+function trustBlocks(): boolean {
+  if (blocksTrusted === null) {
+    try {
+      const st = statSync(process.execPath);
+      blocksTrusted = st.size > 0 && typeof st.blocks === 'number' && st.blocks > 0;
+    } catch {
+      blocksTrusted = false;
+    }
+  }
+  return blocksTrusted;
+}
+
+/** Bytes a file takes on this disk. Online-only cloud files take none. */
+export function onDiskSize(st: { size: number; blocks?: number }, trusted = trustBlocks()): number {
+  return trusted && st.size >= PLACEHOLDER_MIN && st.blocks === 0 ? 0 : st.size;
+}
 
 /**
  * Walks a folder tree without ever following symlinks, junctions or other reparse points.
@@ -83,13 +110,15 @@ export function walk(root: string, opts: WalkOptions = {}): Promise<WalkStats> {
   };
 
   const addFile = (p: string, name: string, depth: number, st: Stats) => {
+    const onDisk = onDiskSize(st);
     stats.files++;
-    stats.bytes += st.size;
+    stats.bytes += onDisk;
     count(p);
     opts.onFile?.({
       path: p,
       name,
       size: st.size,
+      onDisk,
       mtimeMs: st.mtimeMs,
       atimeMs: st.atimeMs,
       birthtimeMs: st.birthtimeMs,
@@ -167,7 +196,7 @@ export async function dirSize(p: string, opts: Omit<WalkOptions, 'onFile'> = {})
   try {
     const st = await fsp.lstat(p);
     if (st.isSymbolicLink()) return 0;
-    if (st.isFile()) return st.size;
+    if (st.isFile()) return onDiskSize(st);
   } catch {
     return 0;
   }

@@ -5,10 +5,14 @@ import type {
   DiskInfo,
   DuplicateGroup,
   FeedbackResult,
+  HistoryEntry,
   IconName,
   InstalledApp,
   JunkCategory,
   LargeFile,
+  Leftover,
+  SystemTask,
+  UpdateState,
   ProtectionStatus,
   ScanProgress,
   Settings,
@@ -114,6 +118,26 @@ function initialJunk(): JunkCategory[] {
   ];
 }
 
+/** Splits a category's size over its locations, so the demo has places to untick. */
+function withItems(list: JunkCategory[]): JunkCategory[] {
+  // Windows Update downloads moved to the administrator section
+  return list.filter((c) => !/windows update/i.test(c.name)).map((c) => {
+    if (c.locations.length < 2) return c;
+    const weights = c.locations.map((_, i) => 1 / (i + 1.3));
+    const wsum = weights.reduce((a, b) => a + b, 0);
+    return { ...c, items: c.locations.map((label, i) => ({ id: `${c.id}|${i}`, label, size: Math.round((c.size * weights[i]) / wsum) })) };
+  });
+}
+
+function findNode(node: SpaceNode, p: string): SpaceNode | null {
+  if (node.path === p && node.kind === 'folder') return node;
+  for (const c of node.children ?? []) {
+    const hit = findNode(c, p);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function initialLargeFiles(): LargeFile[] {
   const f = (dir: string, name: string, size: number, ageDays: number, accessedDays: number, kind: LargeFile['kind']): LargeFile => ({
     path: abs(dir) ? join(dir, name) : join(HOME, dir, name),
@@ -138,6 +162,8 @@ function initialLargeFiles(): LargeFile[] {
     f('Documents', 'Thesis - all drafts.pdf', 410 * MB, 800, 120, 'document'),
     f('Downloads', 'vs_community_installer_cache.zip', 2.9 * GB, 365, 365, 'archive'),
     f(join('AppData', 'Local', 'Docker', 'wsl'), 'ext4.vhdx', 9.2 * GB, 14, 1, 'disk-image'),
+    f('C:\\Program Files\\Steam\\steamapps\\common\\Old Game', 'pak01_dir.vpk', 7.4 * GB, 300, 290, 'other'),
+    f('C:\\Program Files\\Blender\\cache', 'bake-fluid-2024.bphys', 2.1 * GB, 200, 190, 'other'),
     f('D:\\Media\\Movies', 'Dune Part Two (2024) 2160p.mkv', 18.6 * GB, 240, 230, 'video'),
     f('D:\\Backups', 'phone-backup-2023-11.zip', 6.2 * GB, 700, 690, 'archive'),
     f('D:\\ISO', 'Windows Server 2022.iso', 4.9 * GB, 520, 515, 'disk-image'),
@@ -420,6 +446,14 @@ function initialSettings(): Settings {
     theme: 'system',
     largeFileMinMb: 500,
     confirmBeforeClean: true,
+    exclusions: [],
+    dupeMinMb: 1,
+    dupeFolders: [],
+    dupeAllDrives: false,
+    dupePrefer: '',
+    schedule: 'off',
+    autoCleanSafe: false,
+    lowSpaceGb: 0,
   };
 }
 
@@ -442,13 +476,25 @@ export function createMockApi(): CleanlyApi {
   const listeners = new Set<(p: ScanProgress) => void>();
   const emit = (p: ScanProgress) => listeners.forEach((cb) => cb(p));
 
-  let junk = initialJunk();
+  let junk = withItems(initialJunk());
   let large = initialLargeFiles();
   let dupes = initialDupes();
   const tree = initialSpaces();
   const treeD = initialDriveD();
   let startup = initialStartup();
   let apps = initialApps();
+  const gone = new Map<string, InstalledApp>();
+  const closed = new Set<string>();
+  let leftovers: Leftover[] = [];
+  const history: HistoryEntry[] = [];
+  let update: UpdateState = { status: 'idle', current: '0.3.0', canInstall: true };
+  let sysTasks: SystemTask[] = [
+    { id: 'update-downloads', name: 'Windows Update downloads', description: 'Update installers Windows has already used. Windows downloads again anything it still needs.', size: 3.1 * GB, action: 'admin' },
+    { id: 'delivery-cache', name: 'Delivery Optimization cache', description: 'Copies of updates kept to share with other PCs. Windows manages this cache itself; clearing it is safe.', size: null, action: 'admin' },
+    { id: 'component-store', name: 'Old Windows components', description: 'Asks Windows to remove replaced versions of its own components. It can take several minutes, and updates already installed can no longer be rolled back.', size: null, action: 'admin' },
+    { id: 'windows-old', name: 'Previous Windows installation', description: 'The Windows.old folder left by an upgrade. Windows removes it safely from its own Storage settings.', size: 21.4 * GB, action: 'settings' },
+    { id: 'hibernation', name: 'Hibernation file', description: 'hiberfil.sys holds memory for hibernation and fast startup. Turning hibernation off in Windows removes it.', size: 12.7 * GB, action: 'settings' },
+  ];
   let settings = initialSettings();
   const total = 512 * GB;
   let used = 389 * GB;
@@ -516,6 +562,42 @@ export function createMockApi(): CleanlyApi {
       return {};
     },
 
+    async scanFolder(dir) {
+      await wait(500, 1100);
+      const name = dir.split('\\').filter(Boolean).pop() ?? dir;
+      // the demo has no disk: invent a plausible, stable breakdown
+      let seed = 0;
+      for (const ch of dir) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+      const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32);
+      const known = findNode(tree, dir) ?? findNode(treeD, dir);
+      const total = known?.size ?? Math.round((0.4 + rnd() * 4) * GB);
+      const names = ['assets', 'data', 'cache', 'logs', 'bin', 'resources', 'node_modules', 'backup.zip', 'setup.exe', 'archive.7z'];
+      const n = 4 + Math.floor(rnd() * 5);
+      const weights = Array.from({ length: n }, () => 0.2 + rnd());
+      const wsum = weights.reduce((a, b) => a + b, 0);
+      const children: SpaceNode[] = weights.map((w, i) => {
+        const nm = names[(i + (seed % 3)) % names.length];
+        const isFile = nm.includes('.');
+        const child: SpaceNode = { name: nm, path: join(dir, nm), size: Math.round((total * w) / wsum), kind: isFile ? 'file' : 'folder', icon: isFile ? 'file' : nm === 'node_modules' ? 'code' : 'folder', reclaimable: 0 };
+        if (nm === 'node_modules') Object.assign(child, { advice: 'review', note: 'Packages a JavaScript project downloaded. Safe to delete for projects you are not working on; "npm install" brings them back.' });
+        return child;
+      });
+      const app = apps.find((a) => a.path && (dir === a.path || dir.startsWith(a.path + '\\')) && a.canUninstall);
+      return { name, path: dir, size: total, kind: 'folder', icon: 'folder', reclaimable: 0, children: children.sort((a, b) => b.size - a.size), app: app && { id: app.id, name: app.name } };
+    },
+
+    async spaceGrowth(root) {
+      await wait(100, 300);
+      if (root) return null;
+      const pick = (name: string) => tree.children?.find((c) => c.name === name);
+      const items = [
+        { node: pick('AppData'), delta: 6.3 * GB, isNew: false },
+        { node: pick('Videos'), delta: 2.9 * GB, isNew: false },
+        { node: pick('Downloads'), delta: 1.4 * GB, isNew: false },
+      ].flatMap((x) => (x.node ? [{ path: x.node.path, name: x.node.name, size: x.node.size, delta: x.delta, isNew: x.isNew }] : []));
+      return { since: now - 9 * DAY, items };
+    },
+
     async scanJunk() {
       await walk(
         'junk',
@@ -525,8 +607,10 @@ export function createMockApi(): CleanlyApi {
       return clone(junk);
     },
 
-    async cleanJunk(ids) {
-      const picked = junk.filter((c) => ids.includes(c.id) && c.size > 0);
+    async cleanJunk(ids, skipItems = []) {
+      const picked = junk
+        .filter((c) => ids.includes(c.id) && c.size > 0)
+        .map((c) => ({ ...c, size: c.size - (c.items ?? []).filter((i) => skipItems.includes(i.id)).reduce((n, i) => n + i.size, 0) }));
       let freed = 0;
       let removed = 0;
       let failed = 0;
@@ -546,7 +630,12 @@ export function createMockApi(): CleanlyApi {
         removed += c.count;
       }
       emit({ task: 'clean', phase: 'Done', done: picked.length, total: picked.length });
-      junk = junk.map((c) => (ids.includes(c.id) ? { ...c, size: 0, count: 0 } : c));
+      junk = junk.map((c) => {
+        if (!ids.includes(c.id)) return c;
+        const keep = (c.items ?? []).filter((i) => skipItems.includes(i.id));
+        const size = keep.reduce((n, i) => n + i.size, 0);
+        return { ...c, size, count: keep.length, items: keep };
+      });
       used = Math.max(0, used - freed);
       const appData = tree.children?.find((c) => c.name === 'AppData');
       const downloads = tree.children?.find((c) => c.name === 'Downloads');
@@ -564,7 +653,7 @@ export function createMockApi(): CleanlyApi {
         tree.reclaimable = Math.max(0, tree.reclaimable - cut);
         large = large.filter((f) => !(f.path.startsWith(join(HOME, 'Downloads')) && now - f.accessed > 90 * DAY));
       }
-      const result: CleanResult = { freed, removed, failed, skipped };
+      const result: CleanResult = { freed, trashed: 0, removed, failed, skipped };
       return result;
     },
 
@@ -583,7 +672,12 @@ export function createMockApi(): CleanlyApi {
 
     async scanLargeFiles(minBytes) {
       await walk('large', [{ phase: 'Downloads' }, { phase: 'Videos' }, { phase: 'Documents' }, { phase: 'Pictures' }, { phase: 'Everything else' }, { phase: 'Drive D:', current: D }], 1800);
-      return clone(large.filter((f) => f.size >= minBytes).sort((a, b) => b.size - a.size));
+      const owner = (p: string) => {
+        const a = apps.find((x) => x.canUninstall && x.path && p.startsWith(x.path + '\\'));
+        return a && { id: a.id, name: a.name };
+      };
+      const files = clone(large.filter((f) => f.size >= minBytes).sort((a, b) => b.size - a.size)).map((f) => ({ ...f, app: owner(f.path) }));
+      return { files, partial: false };
     },
 
     async scanDuplicates() {
@@ -613,7 +707,7 @@ export function createMockApi(): CleanlyApi {
         }
       }
       const failed = paths.length - removed;
-      return { freed, removed, failed, skipped: failed ? [`${failed} item${failed === 1 ? ' was' : 's were'} not found`] : [] };
+      return { freed: 0, trashed: freed, removed, failed, skipped: failed ? [`${failed} item${failed === 1 ? ' was' : 's were'} not found`] : [] };
     },
 
     async revealPath() {
@@ -640,14 +734,183 @@ export function createMockApi(): CleanlyApi {
       return clone(apps);
     },
 
-    async uninstallApp(id) {
-      await wait(800, 1200);
+    async uninstallPlan(id) {
+      await wait(200, 500);
+      const app = apps.find((a) => a.id === id) ?? gone.get(id);
+      if (!app) throw new Error('That app is no longer installed');
+      const running = ['discord', 'spotify', 'slack'].includes(id) && !closed.has(id) && apps.some((a) => a.id === id) ? [{ pid: 4242, name: app.name }] : [];
+      // WinRAR stands in for an app whose uninstaller was deleted
+      return { id, name: app.name, installDir: app.path, running, hasUninstaller: id !== 'winrar' };
+    },
+
+    async closeApp(id) {
+      await wait(600, 1100);
+      closed.add(id);
+      return { ok: true, message: 'Closed' };
+    },
+
+    async runUninstaller(id) {
       const app = apps.find((a) => a.id === id);
-      if (!app) return { ok: false, message: 'That app is no longer installed' };
-      if (!app.canUninstall) return { ok: false, message: `${app.name} is part of Windows and cannot be removed here` };
+      if (!app) return { status: 'failed', message: 'That app is no longer installed' };
+      if (id === 'winrar') return { status: 'missing', message: `The uninstaller for ${app.name} is missing from the disk` };
+      emit({ task: 'uninstall', phase: `Waiting for ${app.name}'s uninstaller`, done: 0, total: 0 });
+      await wait(1400, 2200);
       apps = apps.filter((a) => a.id !== id);
+      gone.set(id, app);
       if (app.size) used = Math.max(0, used - app.size);
-      return { ok: true, message: `${app.name} was uninstalled` };
+      return { status: 'removed', message: `${app.name} was uninstalled` };
+    },
+
+    async scanLeftovers(ids, mode) {
+      await walk('leftovers', [{ phase: 'Looking through app data' }, { phase: 'Measuring' }], 1300);
+      leftovers = [];
+      let n = 0;
+      for (const id of ids) {
+        const app = apps.find((a) => a.id === id) ?? gone.get(id);
+        if (!app) continue;
+        const short = app.name.split(' ')[0];
+        const vendor = (app.publisher ?? '').split(/[ ,]/)[0];
+        const L = (kind: Leftover['kind'], label: string, detail: string, mb: number, confidence: Leftover['confidence'], reason: string, needsAdmin = false): Leftover => ({
+          id: `lf:${id}:${n++}`, appId: id, appName: app.name, kind, label, detail, size: Math.round(mb * MB), confidence, reason, needsAdmin,
+          permanent: needsAdmin && kind !== 'registry',
+        });
+        const data = [
+          L('folder', app.name, `~/AppData/Roaming/${app.name}`, 180 + (app.name.length % 7) * 31, 'high', 'Named after the app and holds its own program files'),
+          L('folder', app.name, `~/AppData/Local/${vendor}/${app.name}`, 64, 'medium', `Named after the app, inside a ${vendor} folder`),
+          L('folder', short, `~/AppData/Local/${short}`, 22, 'low', 'Only the name is similar'),
+        ];
+        if (mode === 'reset') {
+          leftovers.push(...data.slice(0, 2));
+          continue;
+        }
+        if (mode === 'force') {
+          leftovers.push(L('folder', app.name, app.path ?? '', (app.size ?? 0) / MB, 'high', "The app's install folder", true));
+          leftovers.push(L('registry', `Registry settings: ${app.name}`, `HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${app.name}`, 0, 'high', "The app's entry in the installed programs list", true));
+        }
+        leftovers.push(
+          ...data,
+          L('registry', `Registry settings: ${app.name}`, `HKEY_CURRENT_USER\\Software\\${vendor}\\${app.name}`, 0, 'high', `Named after the app, inside a ${vendor} key`),
+          L('shortcut', `Shortcut: ${app.name}`, `~/Desktop/${app.name}.lnk`, 0.002, 'high', "Points into the app's install folder"),
+          L('startup', `Startup entry: ${short}Update`, `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\${short}Update`, 0, 'high', "Starts a program in the app's install folder"),
+          L('task', `Scheduled task: ${short} Updater`, `\\${short} Updater`, 0, 'high', "Runs a program in the app's install folder", true),
+          L('folder', app.name, `C:\\ProgramData\\${app.name}`, 12, 'medium', 'Named after the app', true),
+        );
+      }
+      const rank = { high: 0, medium: 1, low: 2 };
+      leftovers.sort((a, b) => rank[a.confidence] - rank[b.confidence] || b.size - a.size);
+      return clone(leftovers);
+    },
+
+    async removeLeftovers(ids) {
+      await wait(700, 1300);
+      const picked = leftovers.filter((l) => ids.includes(l.id));
+      leftovers = leftovers.filter((l) => !ids.includes(l.id));
+      const admin = picked.filter((l) => l.needsAdmin);
+      const freed = admin.reduce((n, l) => n + l.size, 0);
+      const trashed = picked.filter((l) => !l.needsAdmin).reduce((n, l) => n + l.size, 0);
+      used = Math.max(0, used - freed);
+      // a forced removal takes the app out of the list
+      for (const l of picked) {
+        const app = apps.find((a) => a.id === l.appId);
+        if (app && l.detail === app.path) {
+          apps = apps.filter((a) => a.id !== app.id);
+          gone.set(app.id, app);
+        }
+      }
+      if (picked.length === 0) return { freed: 0, trashed: 0, removed: 0, failed: 0, skipped: [], historyId: null };
+      const names = [...new Set(picked.map((l) => l.appName))];
+      const hasReg = picked.some((l) => l.kind === 'registry' || l.kind === 'startup');
+      const entry: HistoryEntry = {
+        id: `h${history.length + 1}-${Date.now()}`, at: Date.now(), kind: 'leftovers',
+        title: names.length === 1 ? (names[0] === 'No installed app' ? 'Folders of removed apps' : `Leftovers of ${names[0]}`) : `Leftovers of ${names.length} apps`,
+        freed, trashed, removed: picked.length, items: picked.map((l) => l.detail), more: 0,
+        note: hasReg ? 'Registry settings were saved first and can be put back' : undefined,
+        inTrash: trashed > 0, canUndo: hasReg, undone: false,
+      };
+      history.unshift(entry);
+      return { freed, trashed, removed: picked.length, failed: 0, skipped: [], historyId: entry.id };
+    },
+
+    async scanOrphans() {
+      await walk('leftovers', [{ phase: 'Listing installed apps' }, { phase: 'Looking for abandoned folders' }], 1500);
+      const O = (label: string, detail: string, mb: number, confidence: Leftover['confidence'], months: number, admin = false): Leftover => ({
+        id: `lf:orphan:${label}`, appId: 'orphan', appName: 'No installed app', kind: 'folder', label, detail, size: mb * MB, confidence,
+        reason: admin ? `No installed app uses this folder, and nothing inside has changed for ${months} months` : `No installed app has this name, and nothing inside has changed for ${months} months`,
+        needsAdmin: admin, permanent: admin,
+      });
+      leftovers = [
+        O('PhotoScape X', 'C:\\Program Files\\PhotoScape X', 412, 'medium', 19, true),
+        O('Camtasia 2021', '~/AppData/Roaming/Camtasia 2021', 1320, 'low', 26),
+        O('Origin', '~/AppData/Local/Origin', 640, 'low', 31),
+        O('TeamViewer', '~/AppData/Roaming/TeamViewer', 38, 'low', 14),
+      ];
+      return clone(leftovers);
+    },
+
+    async systemTasks() {
+      await wait(300, 700);
+      return clone(sysTasks);
+    },
+
+    async runSystemTasks(ids) {
+      await wait(1500, 2400);
+      const picked = sysTasks.filter((t) => ids.includes(t.id) && t.action === 'admin');
+      const freed = picked.reduce((n, t) => n + (t.size ?? 1.1 * GB), 0);
+      sysTasks = sysTasks.filter((t) => !picked.includes(t));
+      used = Math.max(0, used - freed);
+      if (picked.length === 0) return { freed: 0, trashed: 0, removed: 0, failed: 0, skipped: [], historyId: null };
+      const entry: HistoryEntry = {
+        id: `h${history.length + 1}-${Date.now()}`, at: Date.now(), kind: 'system', title: 'Windows cleanup', freed, trashed: 0, removed: picked.length,
+        items: picked.map((t) => t.name), more: 0, inTrash: false, canUndo: false, undone: false,
+      };
+      history.unshift(entry);
+      return { freed, trashed: 0, removed: picked.length, failed: 0, skipped: [], historyId: entry.id };
+    },
+
+    async openStorageSettings() {
+      await wait(50, 120);
+    },
+
+    async history() {
+      await wait(150, 400);
+      return clone(history);
+    },
+
+    async undoHistory(id) {
+      await wait(500, 900);
+      const entry = history.find((h) => h.id === id);
+      if (!entry || !entry.canUndo || entry.undone) return { ok: false, message: 'There is nothing to put back for this entry' };
+      entry.undone = true;
+      return { ok: true, message: 'Registry settings were put back. Files are in the Recycle Bin, where you can restore them' };
+    },
+
+    async updateState() {
+      return { ...update };
+    },
+
+    async checkForUpdates() {
+      update = { ...update, status: 'checking' };
+      await wait(900, 1500);
+      update = { ...update, status: 'available', version: '0.4.0', checkedAt: Date.now() };
+      return { ...update };
+    },
+
+    async downloadUpdate() {
+      update = { ...update, status: 'downloading', percent: 0 };
+      const timer = setInterval(() => {
+        const percent = Math.min(100, (update.percent ?? 0) + 20);
+        update = percent >= 100 ? { ...update, status: 'ready', percent } : { ...update, percent };
+        if (percent >= 100) clearInterval(timer);
+      }, 500);
+      return { ...update };
+    },
+
+    async installUpdate() {
+      update = { status: 'none', current: update.version ?? update.current, canInstall: true, checkedAt: Date.now() };
+    },
+
+    async openTrash() {
+      await wait(50, 120);
     },
 
     async protection() {
@@ -742,6 +1005,14 @@ export function createMockApi(): CleanlyApi {
       } catch {
         /* ignore malformed links */
       }
+    },
+
+    async cancelScan() {
+      /* demo scans are too short to stop */
+    },
+
+    async pickFolder() {
+      return join(HOME, 'Documents', 'Keep');
     },
 
     onProgress(cb) {

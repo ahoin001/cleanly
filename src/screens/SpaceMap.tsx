@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { DiskInfo, SpaceNode } from '../../shared/types';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import type { AppLink, DiskInfo, SpaceGrowth, SpaceNode } from '../../shared/types';
 import { api } from '../api';
 import { Bubbles, type BubbleDatum } from '../components/Bubbles';
+import { CancelScan } from '../components/CancelScan';
 import { Icon } from '../components/Icon';
+import { UninstallFlow } from '../components/UninstallFlow';
 import { Empty, Progress, ScreenHead, Segmented } from '../components/ui';
-import { formatBytes, shortPath, splitBytes } from '../lib/format';
+import { formatBytes, shortPath, splitBytes, timeAgo } from '../lib/format';
 import { useFileIcons } from '../lib/useFileIcons';
 import { driveName, useStore } from '../state';
 import './files.css';
@@ -26,12 +28,35 @@ interface Source {
 }
 // the picked source survives leaving the screen
 let lastSource = HOME_SRC;
+// things collected for removal while looking around; survives leaving the screen too
+interface Listed {
+  id: string;
+  path: string;
+  name: string;
+  size: number;
+}
+let savedList: Listed[] = [];
 
 export default function SpaceMap() {
-  const { spaceMaps, spacesBusy, spacesFailed, scanSpaces, scanning, progress, system, disks, toast, go } = useStore();
+  const { spaceMaps, spacesBusy, spacesFailed, scanSpaces, scanning, progress, system, disks, toast, go, neverTouch, refreshDisk } = useStore();
   const [picked, setPicked] = useState(lastSource);
   const [trail, setTrail] = useState<SpaceNode[]>([]);
   const [focus, setFocus] = useState<string | null>(null);
+  // folders measured on demand, below what the first map covers
+  const loaded = useRef(new Map<string, SpaceNode>());
+  const [opening, setOpening] = useState<string | null>(null);
+  const [acting, setActing] = useState<string | null>(null);
+  const [askTrash, setAskTrash] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [gone, setGone] = useState<Record<string, number>>({});
+  const [uninstalling, setUninstalling] = useState<AppLink | null>(null);
+  const [grew, setGrew] = useState<SpaceGrowth | null>(null);
+  const [listed, setListedState] = useState<Listed[]>(savedList);
+  const [askList, setAskList] = useState(false);
+  const setListed = (next: Listed[]) => {
+    savedList = next;
+    setListedState(next);
+  };
 
   const sources = useMemo<Source[]>(
     () => [{ key: HOME_SRC, label: 'Home' }, ...(disks ?? []).map((d) => ({ key: d.mount, label: driveName(d), disk: d }))],
@@ -52,10 +77,28 @@ export default function SpaceMap() {
   useEffect(() => {
     setTrail([]);
     setFocus(null);
+    setGone({});
+    setActing(null);
+    loaded.current.clear();
   }, [tree]);
 
+  // what got bigger since an earlier map of the same place
+  useEffect(() => {
+    let live = true;
+    setGrew(null);
+    if (!tree) return;
+    api.spaceGrowth(root).then(
+      (g) => live && setGrew(g && g.items.length > 0 ? g : null),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [tree, root]);
+
   const current = trail.length ? trail[trail.length - 1] : tree;
-  const kids = useMemo(() => [...(current?.children ?? [])].filter((c) => c.size > 0).sort(bySize), [current]);
+  const kids = useMemo(() => [...(current?.children ?? [])].filter((c) => c.size > 0 && !(nodeId(c) in gone)).sort(bySize), [current, gone]);
+  const goneHere = (current?.children ?? []).reduce((n, c) => n + (gone[nodeId(c)] ?? 0), 0);
 
   const fileIcons = useFileIcons(kids.slice(0, 80).map((c) => (c.kind === 'file' ? c.path : null)));
   // only rebuild the bubbles when an icon actually arrives, not on every render
@@ -77,13 +120,96 @@ export default function SpaceMap() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kids, iconSig]);
 
+  const canDrill = (n: SpaceNode) => !!n.children?.length || (n.kind === 'folder' && n.icon !== 'more');
+  const canAct = (n: SpaceNode) => n.kind !== 'other' && n.icon !== 'more' && n.name !== 'Loose files';
+
   const open = (node: SpaceNode) => {
+    setActing(null);
+    setAskTrash(false);
     if (node.children?.length) {
       setTrail((t) => [...t, node]);
       setFocus(null);
-    } else {
-      setFocus(nodeId(node));
+      return;
     }
+    if (!canDrill(node)) {
+      setFocus(nodeId(node));
+      return;
+    }
+    const ready = loaded.current.get(node.path);
+    if (ready) {
+      setTrail((t) => [...t, ready]);
+      setFocus(null);
+      return;
+    }
+    if (opening) return;
+    const from = tree;
+    setOpening(nodeId(node));
+    api
+      .scanFolder(node.path)
+      .then((full) => {
+        // keep what the map already knew about this folder (name, icon, advice)
+        const merged = { ...node, ...full, name: node.name, icon: node.icon };
+        loaded.current.set(node.path, merged);
+        if (from !== tree) return;
+        setTrail((t) => [...t, merged]);
+        setFocus(null);
+      })
+      .catch((e: unknown) => {
+        if (!(e instanceof Error && e.message === 'Scan cancelled')) toast(e instanceof Error ? e.message : 'Could not open that folder', 'err');
+      })
+      .finally(() => setOpening(null));
+  };
+
+  const trash = async (node: SpaceNode) => {
+    setWorking(true);
+    try {
+      const res = await api.trashPaths([node.path]);
+      if (res.removed > 0) {
+        setGone((g) => ({ ...g, [nodeId(node)]: node.size }));
+        setActing(null);
+        toast(`${node.name} moved to the Trash · ${formatBytes(res.trashed)}`);
+        void refreshDisk();
+      } else {
+        toast(res.skipped[0] ?? `${node.name} is protected and was left alone`, 'err');
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not move that to the Trash', 'err');
+    } finally {
+      setWorking(false);
+      setAskTrash(false);
+    }
+  };
+
+  const addToList = (node: SpaceNode) => {
+    const id = nodeId(node);
+    // a folder already on the list covers everything inside it
+    if (!listed.some((l) => l.id === id || node.path.startsWith(l.path + '\\') || node.path.startsWith(l.path + '/'))) {
+      setListed([...listed.filter((l) => !l.path.startsWith(node.path + '\\') && !l.path.startsWith(node.path + '/')), { id, path: node.path, name: node.name, size: node.size }]);
+    }
+    setActing(null);
+  };
+
+  const trashList = async () => {
+    setWorking(true);
+    try {
+      const res = await api.trashPaths(listed.map((l) => l.path));
+      const note = res.failed > 0 ? ` · ${res.skipped[0] ?? `${res.failed} left alone`}` : '';
+      toast(`${res.removed} ${res.removed === 1 ? 'item' : 'items'} moved to the Trash · ${formatBytes(res.trashed)}${note}`, res.removed > 0 ? 'ok' : 'err');
+      if (res.failed === 0) setGone((g) => ({ ...g, ...Object.fromEntries(listed.map((l) => [l.id, l.size])) }));
+      setListed([]);
+      void refreshDisk();
+      if (res.failed > 0) void rescan();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not move those to the Trash', 'err');
+    } finally {
+      setWorking(false);
+      setAskList(false);
+    }
+  };
+
+  const protect = async (node: SpaceNode) => {
+    await neverTouch(node.path);
+    setActing(null);
   };
 
   const onBubble = (id: string) => {
@@ -119,7 +245,7 @@ export default function SpaceMap() {
   }, [focus]);
 
   const loading = busy || (!root && scanning);
-  const total = splitBytes(current?.size ?? 0);
+  const total = splitBytes(Math.max(0, (current?.size ?? 0) - goneHere));
   const rootLabel = source.disk ? source.label : tree?.name || 'Home';
   const where = source.disk ? `drive ${source.label}` : 'your home folder';
 
@@ -159,6 +285,7 @@ export default function SpaceMap() {
               <p>{prog?.phase ?? (source.disk ? `Walking through every folder on ${where}. A full drive can take a few minutes.` : 'Walking through your home folder. Big drives take a minute.')}</p>
               <Progress value={prog && prog.total > 0 ? prog.done / prog.total : undefined} />
               {prog?.current && <div className="cur">{shortPath(prog.current, home)}</div>}
+              <CancelScan task="spaces" />
             </div>
           ) : failed ? (
             <Empty icon="warning" title={`Couldn't map ${source.disk ? source.label : 'your folders'}`} text="Something got in the way. Give it another try.">
@@ -211,7 +338,7 @@ export default function SpaceMap() {
             )}
             <div className="fx-stage-foot">
               <i />
-              <span>Badge: something here can be cleaned</span>
+              <span>{tree.partial ? 'This map stopped early, so real sizes are at least this big' : 'Badge: something here can be cleaned'}</span>
               <span className="grow" />
               {busy && (
                 <>
@@ -232,6 +359,40 @@ export default function SpaceMap() {
                 <Icon name="reveal" />
               </button>
             </div>
+            {grew && current === tree && (
+              <div className="fx-grew">
+                <div className="fx-grew-head">
+                  <Icon name="clock" />
+                  Grew since {timeAgo(grew.since)}
+                </div>
+                {grew.items.slice(0, 4).map((g) => (
+                  <button key={g.path} type="button" className="fx-grew-row" title={g.path} onClick={() => open({ name: g.name, path: g.path, size: g.size, kind: 'folder', icon: 'folder', reclaimable: 0 })}>
+                    <span className="grow">{shortPath(g.path, home)}</span>
+                    <b>
+                      +{formatBytes(g.delta)}
+                      {g.isNew ? ' · new' : ''}
+                    </b>
+                  </button>
+                ))}
+              </div>
+            )}
+            {current.app && current !== tree && (
+              <div className="fx-hint">
+                <Icon name="apps" />
+                <span className="grow">
+                  This folder belongs to <b>{current.app.name}</b>.
+                </span>
+                <button type="button" className="btn small" onClick={() => setUninstalling(current.app ?? null)}>
+                  Uninstall
+                </button>
+              </div>
+            )}
+            {current.note && current !== tree && (
+              <div className={`fx-hint fx-advice ${current.advice ?? ''}`}>
+                <Icon name={current.advice === 'keep' ? 'lock' : current.advice === 'safe' ? 'check' : 'spark'} />
+                <span className="grow">{current.note}</span>
+              </div>
+            )}
             {current.reclaimable >= HINT_MIN && (
               <div className="fx-hint">
                 <Icon name="spark" />
@@ -247,65 +408,175 @@ export default function SpaceMap() {
               <Empty icon="folder" title="Empty folder" />
             ) : (
               <div className="list fx-list">
-                {kids.slice(0, 80).map((c) => {
-                  const drill = !!c.children?.length;
+                {kids.slice(0, 200).map((c) => {
+                  const id = nodeId(c);
+                  const drill = canDrill(c);
                   const share = current.size > 0 ? Math.max(1, Math.round((c.size / current.size) * 100)) : 0;
                   const img = fileIcons[c.path];
+                  const isActing = acting === id;
                   return (
-                    <div
-                      key={nodeId(c)}
-                      id={`fx-node-${nodeId(c)}`}
-                      className={`row${drill ? ' drill' : ''}${focus === nodeId(c) ? ' sel' : ''}`}
-                      onClick={() => open(c)}
-                      role={drill ? 'button' : undefined}
-                      tabIndex={drill ? 0 : undefined}
-                      onKeyDown={(e) => {
-                        if (drill && (e.key === 'Enter' || e.key === ' ')) {
-                          e.preventDefault();
-                          open(c);
-                        }
-                      }}
-                    >
-                      {img ? (
-                        <span className="chip-ico real">
-                          <img src={img} alt="" draggable={false} />
-                        </span>
-                      ) : (
-                        <span className={`chip-ico${c.reclaimable >= HINT_MIN ? ' warm' : ''}`}>
-                          <Icon name={c.icon} />
-                        </span>
-                      )}
-                      <div className="grow">
-                        <div className="title">{c.name}</div>
-                        {c.reclaimable >= HINT_MIN ? (
-                          <div className="sub">{formatBytes(c.reclaimable)} can go</div>
-                        ) : (
-                          <div className="fx-share">
-                            <i style={{ width: `${share}%` }} />
-                          </div>
-                        )}
-                      </div>
-                      <span className="size">{formatBytes(c.size)}</span>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="Show in folder"
-                        aria-label={`Show ${c.name} in folder`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          reveal(c.path);
+                    <Fragment key={id}>
+                      <div
+                        id={`fx-node-${id}`}
+                        className={`row${drill ? ' drill' : ''}${focus === id || isActing ? ' sel' : ''}`}
+                        onClick={() => open(c)}
+                        role={drill ? 'button' : undefined}
+                        tabIndex={drill ? 0 : undefined}
+                        onKeyDown={(e) => {
+                          if (drill && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            open(c);
+                          }
                         }}
                       >
-                        <Icon name="reveal" />
-                      </button>
-                    </div>
+                        {opening === id ? (
+                          <span className="chip-ico">
+                            <span className="spinner" />
+                          </span>
+                        ) : img ? (
+                          <span className="chip-ico real">
+                            <img src={img} alt="" draggable={false} />
+                          </span>
+                        ) : (
+                          <span className={`chip-ico${c.reclaimable >= HINT_MIN ? ' warm' : ''}`}>
+                            <Icon name={c.icon} />
+                          </span>
+                        )}
+                        <div className="grow">
+                          <div className="title">{c.name}</div>
+                          {c.app ? (
+                            <div className="sub">Part of {c.app.name}</div>
+                          ) : c.reclaimable >= HINT_MIN ? (
+                            <div className="sub">{formatBytes(c.reclaimable)} can go</div>
+                          ) : (
+                            <div className="fx-share">
+                              <i style={{ width: `${share}%` }} />
+                            </div>
+                          )}
+                        </div>
+                        {c.advice && (
+                          <span className={`tag ${c.advice === 'review' ? 'review' : c.advice}`} title={c.note}>
+                            {c.advice === 'keep' ? 'Keep' : c.advice === 'safe' ? 'Safe' : 'Review'}
+                          </span>
+                        )}
+                        <span className="size">{formatBytes(c.size)}</span>
+                        {canAct(c) && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="Actions"
+                            aria-label={`Actions for ${c.name}`}
+                            aria-expanded={isActing}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAskTrash(false);
+                              setActing(isActing ? null : id);
+                            }}
+                          >
+                            <Icon name="more" />
+                          </button>
+                        )}
+                      </div>
+                      {isActing && (
+                        <div className="fx-actions">
+                          {c.note && <p>{c.note}</p>}
+                          {askTrash ? (
+                            <div className="fx-actions-row">
+                              <span className="grow">Move {c.name} ({formatBytes(c.size)}) to the Trash?</span>
+                              <button type="button" className="btn small ghost" disabled={working} onClick={() => setAskTrash(false)}>
+                                Cancel
+                              </button>
+                              <button type="button" className="btn small danger" disabled={working} onClick={() => void trash(c)}>
+                                {working ? <span className="spinner" /> : <Icon name="trash" />}
+                                Move to Trash
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="fx-actions-row">
+                              {c.app && (
+                                <button type="button" className="btn small primary" onClick={() => setUninstalling(c.app ?? null)}>
+                                  <Icon name="apps" />
+                                  Uninstall {c.app.name}
+                                </button>
+                              )}
+                              {c.advice !== 'keep' && !c.app && (
+                                <>
+                                  <button type="button" className="btn small" onClick={() => setAskTrash(true)}>
+                                    <Icon name="trash" />
+                                    Move to Trash
+                                  </button>
+                                  <button type="button" className="btn small" disabled={listed.some((l) => l.id === id)} onClick={() => addToList(c)}>
+                                    <Icon name="plus" />
+                                    {listed.some((l) => l.id === id) ? 'On the list' : 'Add to removal list'}
+                                  </button>
+                                </>
+                              )}
+                              <button type="button" className="btn small" onClick={() => reveal(c.path)}>
+                                <Icon name="reveal" />
+                                Show in folder
+                              </button>
+                              <button type="button" className="btn small ghost" title="Cleanly will never remove or list this" onClick={() => void protect(c)}>
+                                <Icon name="lock" />
+                                Never touch
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </Fragment>
                   );
                 })}
-                {kids.length > 80 && <div className="row sub muted">and {kids.length - 80} smaller items</div>}
+                {kids.length > 200 && <div className="row sub muted">and {kids.length - 200} smaller items</div>}
               </div>
             )}
           </aside>
         </div>
+      )}
+      {listed.length > 0 && (
+        <div className="fx-dock" role={askList ? 'alertdialog' : undefined} aria-label="Removal list">
+          <span className="chip-ico">
+            <Icon name="trash" />
+          </span>
+          <div className="grow">
+            {askList ? (
+              <>
+                <div className="fx-dock-q">
+                  Move {listed.length} {listed.length === 1 ? 'item' : 'items'} ({formatBytes(listed.reduce((n, l) => n + l.size, 0))}) to the Trash?
+                </div>
+                <div className="fx-dock-note">You can restore them from the Trash until you empty it.</div>
+              </>
+            ) : (
+              <>
+                <div className="fx-dock-q">
+                  Removal list: {listed.length} {listed.length === 1 ? 'item' : 'items'} · {formatBytes(listed.reduce((n, l) => n + l.size, 0))}
+                </div>
+                <div className="fx-dock-sub" title={listed.map((l) => l.path).join('\n')}>
+                  {listed.map((l) => l.name).join(', ')}
+                </div>
+              </>
+            )}
+          </div>
+          <button type="button" className="btn ghost" disabled={working} onClick={() => (askList ? setAskList(false) : setListed([]))}>
+            {askList ? 'Cancel' : 'Clear'}
+          </button>
+          <button type="button" className="btn primary" disabled={working} onClick={() => (askList ? void trashList() : setAskList(true))}>
+            {working ? <span className="spinner on-ink" /> : <Icon name="trash" />}
+            Move to Trash
+          </button>
+        </div>
+      )}
+      {uninstalling && (
+        <UninstallFlow
+          apps={[uninstalling]}
+          mode="uninstall"
+          onClose={(changed) => {
+            setUninstalling(null);
+            if (changed) {
+              void refreshDisk();
+              void rescan();
+            }
+          }}
+        />
       )}
     </div>
   );
