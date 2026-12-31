@@ -229,8 +229,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const off = api.onProgress(setProgress);
     api.system().then(setSystem).catch(() => undefined);
     api.getSettings().then(setSettingsState).catch(() => undefined);
+    // the background check runs about 20 seconds after launch; say so once if it found something
+    const updateTimer = window.setTimeout(() => {
+      api.updateState().then(
+        (u) => u.status === 'available' && toast(`Cleanly ${u.version} is available. Open Settings to update.`),
+        () => undefined,
+      );
+    }, 45_000);
     void smartScan();
-    return off;
+    return () => {
+      window.clearTimeout(updateTimer);
+      off();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [smartScan]);
 
   // live-follow the OS while the appearance is 'system'

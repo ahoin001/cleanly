@@ -4,13 +4,13 @@
 
 Cleanly finds caches, temp files and forgotten downloads, shows where your space went, and clears it safely — no subscription, no ads, no scare tactics.
 
-**[Download](https://github.com/0xCodez/cleanly/releases/latest)** · **[Website](https://getcleanly.vercel.app)** · **[Feedback](mailto:contact@beyond-media.ai)**
+**[Download](https://github.com/ahoin001/cleanly/releases/latest)** · **[Website](https://getcleanly.vercel.app)** · **[Feedback](mailto:contact@beyond-media.ai)**
 
 | Platform | Download |
 |---|---|
-| Windows 10/11 (x64) | [Installer](https://github.com/0xCodez/cleanly/releases/latest/download/Cleanly-setup.exe) · [Portable](https://github.com/0xCodez/cleanly/releases/latest/download/Cleanly-portable.exe) |
-| macOS — Apple Silicon | [Cleanly-mac-arm64.dmg](https://github.com/0xCodez/cleanly/releases/latest/download/Cleanly-mac-arm64.dmg) |
-| macOS — Intel | [Cleanly-mac-x64.dmg](https://github.com/0xCodez/cleanly/releases/latest/download/Cleanly-mac-x64.dmg) |
+| Windows 10/11 (x64) | [Installer](https://github.com/ahoin001/cleanly/releases/latest/download/Cleanly-setup.exe) · [Portable](https://github.com/ahoin001/cleanly/releases/latest/download/Cleanly-portable.exe) |
+| macOS — Apple Silicon | [Cleanly-mac-arm64.dmg](https://github.com/ahoin001/cleanly/releases/latest/download/Cleanly-mac-arm64.dmg) |
+| macOS — Intel | [Cleanly-mac-x64.dmg](https://github.com/ahoin001/cleanly/releases/latest/download/Cleanly-mac-x64.dmg) |
 
 ## Features
 
@@ -84,7 +84,9 @@ design/          early UI explorations
 
 ### Releases
 
-Pushing a tag like `v0.2.0` runs the **Build Cleanly** workflow: Windows builds on `windows-latest`, macOS on `macos-latest`, and both are attached to a new GitHub Release. Installer file names carry no version, so the `releases/latest/download/...` links above always point to the newest build.
+Pushing a tag like `v0.3.0` runs the **Build Cleanly** workflow: Windows builds on `windows-latest`, macOS on `macos-latest`, and both are attached to a new GitHub Release. Installer file names carry no version, so the `releases/latest/download/...` links above always point to the newest build.
+
+The release also carries `latest.yml`, which is how installed copies find it. To ship an update: raise `version` in `package.json`, merge, and push a matching tag. Cleanly checks GitHub Releases shortly after it starts and every six hours, and **Settings → Updates** checks on demand. The Windows installer build downloads the update when you ask, verifies its checksum and installs it on restart. The portable exe and the macOS build (not signed with a Developer ID, which macOS requires for self-updating) show the new version and open the download page.
 
 ## Support
 

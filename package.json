@@ -1,7 +1,7 @@
 {
   "name": "cleanly",
   "productName": "Cleanly",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A stylish, safe PC cleaner for Windows and macOS",
   "author": "0xCodez",
   "license": "UNLICENSED",
@@ -33,6 +33,7 @@
     "cross-env": "^10.1.0",
     "electron": "^45.1.0",
     "electron-builder": "^26.18.0",
+    "electron-updater": "^6.8.11",
     "esbuild": "^0.28.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

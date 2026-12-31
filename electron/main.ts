@@ -19,6 +19,7 @@ import { getDisk, listDisks } from './services/disk';
 import { getFileIcons } from './services/icons';
 import { addHistory, listHistory } from './services/history';
 import { startScheduler } from './services/scheduler';
+import { checkForUpdates, downloadUpdate, installUpdate, startUpdateChecks, updateState } from './services/updates';
 import { saveSnapshot, spaceGrowth } from './services/snapshots';
 import { openStorageSettings, runSystemTasks, systemTasks } from './services/systemCleanup';
 import { closeApp, openTrash, removeLeftovers, runUninstaller, scanLeftovers, scanOrphans, undoHistory, uninstallPlan } from './services/uninstall';
@@ -156,6 +157,10 @@ const handlers: Handlers = {
   history: () => listHistory(),
   undoHistory: (id) => undoHistory(id),
   openTrash: () => openTrash(),
+  updateState: async () => updateState(),
+  checkForUpdates: () => checkForUpdates(),
+  downloadUpdate: () => downloadUpdate(),
+  installUpdate: async () => installUpdate(),
   protection: () => getProtection(),
   getSettings: () => getSettings(),
   setSettings: async (patch) => {
@@ -253,6 +258,7 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.on('updated', syncChrome);
     registerIpc();
     createWindow();
+    startUpdateChecks();
     startScheduler(
       () => {
         if (!win) createWindow();

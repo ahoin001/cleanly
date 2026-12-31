@@ -12,6 +12,7 @@ import type {
   LargeFile,
   Leftover,
   SystemTask,
+  UpdateState,
   ProtectionStatus,
   ScanProgress,
   Settings,
@@ -486,6 +487,7 @@ export function createMockApi(): CleanlyApi {
   const closed = new Set<string>();
   let leftovers: Leftover[] = [];
   const history: HistoryEntry[] = [];
+  let update: UpdateState = { status: 'idle', current: '0.3.0', canInstall: true };
   let sysTasks: SystemTask[] = [
     { id: 'update-downloads', name: 'Windows Update downloads', description: 'Update installers Windows has already used. Windows downloads again anything it still needs.', size: 3.1 * GB, action: 'admin' },
     { id: 'delivery-cache', name: 'Delivery Optimization cache', description: 'Copies of updates kept to share with other PCs. Windows manages this cache itself; clearing it is safe.', size: null, action: 'admin' },
@@ -880,6 +882,31 @@ export function createMockApi(): CleanlyApi {
       if (!entry || !entry.canUndo || entry.undone) return { ok: false, message: 'There is nothing to put back for this entry' };
       entry.undone = true;
       return { ok: true, message: 'Registry settings were put back. Files are in the Recycle Bin, where you can restore them' };
+    },
+
+    async updateState() {
+      return { ...update };
+    },
+
+    async checkForUpdates() {
+      update = { ...update, status: 'checking' };
+      await wait(900, 1500);
+      update = { ...update, status: 'available', version: '0.4.0', checkedAt: Date.now() };
+      return { ...update };
+    },
+
+    async downloadUpdate() {
+      update = { ...update, status: 'downloading', percent: 0 };
+      const timer = setInterval(() => {
+        const percent = Math.min(100, (update.percent ?? 0) + 20);
+        update = percent >= 100 ? { ...update, status: 'ready', percent } : { ...update, percent };
+        if (percent >= 100) clearInterval(timer);
+      }, 500);
+      return { ...update };
+    },
+
+    async installUpdate() {
+      update = { status: 'none', current: update.version ?? update.current, canInstall: true, checkedAt: Date.now() };
     },
 
     async openTrash() {

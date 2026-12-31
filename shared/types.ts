@@ -192,6 +192,20 @@ export interface RemovalResult extends CleanResult {
   historyId: string | null;
 }
 
+export interface UpdateState {
+  /** none = up to date. unsupported = a development run. */
+  status: 'idle' | 'checking' | 'none' | 'available' | 'downloading' | 'ready' | 'error' | 'unsupported';
+  /** the version running now */
+  current: string;
+  /** the newer version, once one is found */
+  version?: string;
+  percent?: number;
+  message?: string;
+  checkedAt?: number;
+  /** false where the app cannot replace itself (portable exe, macOS): the download page opens instead */
+  canInstall: boolean;
+}
+
 /** Space only Windows itself, or an administrator, can give back. */
 export interface SystemTask {
   id: string;
@@ -354,6 +368,12 @@ export interface CleanlyApi {
   /** puts back the registry settings a History entry removed */
   undoHistory(id: string): Promise<{ ok: boolean; message: string }>;
   openTrash(): Promise<void>;
+  updateState(): Promise<UpdateState>;
+  checkForUpdates(): Promise<UpdateState>;
+  /** downloads the update, or opens the download page where the app cannot update itself */
+  downloadUpdate(): Promise<UpdateState>;
+  /** restarts into the downloaded version */
+  installUpdate(): Promise<void>;
   protection(): Promise<ProtectionStatus>;
   getSettings(): Promise<Settings>;
   setSettings(patch: Partial<Omit<Settings, 'hasClaudeKey' | 'hasOpenAiKey'>>): Promise<Settings>;
@@ -373,7 +393,7 @@ export interface CleanlyApi {
 /** Names of the request/response methods, used to wire IPC in preload and main. */
 export const API_METHODS = [
   'system', 'disk', 'disks', 'fileIcons', 'scanJunk', 'cleanJunk', 'scanSpaces', 'scanFolder', 'spaceGrowth', 'scanLargeFiles', 'scanDuplicates', 'trashPaths',
-  'revealPath', 'startupItems', 'setStartupItem', 'installedApps', 'uninstallPlan', 'closeApp', 'runUninstaller', 'scanLeftovers', 'removeLeftovers', 'scanOrphans', 'systemTasks', 'runSystemTasks', 'openStorageSettings', 'history', 'undoHistory', 'openTrash', 'protection', 'getSettings',
+  'revealPath', 'startupItems', 'setStartupItem', 'installedApps', 'uninstallPlan', 'closeApp', 'runUninstaller', 'scanLeftovers', 'removeLeftovers', 'scanOrphans', 'systemTasks', 'runSystemTasks', 'openStorageSettings', 'history', 'undoHistory', 'openTrash', 'updateState', 'checkForUpdates', 'downloadUpdate', 'installUpdate', 'protection', 'getSettings',
   'setSettings', 'setApiKey', 'askAi', 'tipsProfile', 'startTip', 'sendFeedback', 'openExternal',
   'cancelScan', 'pickFolder',
 ] as const satisfies readonly Exclude<keyof CleanlyApi, 'onProgress'>[];

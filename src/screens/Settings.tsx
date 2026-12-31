@@ -3,6 +3,7 @@ import type { AiProvider, Background, Schedule, Settings as SettingsData, Theme 
 import { api } from '../api';
 import { BrandMark, Icon } from '../components/Icon';
 import { ScreenHead, Segmented, Toggle } from '../components/ui';
+import { Updates } from '../components/Updates';
 import { useStore } from '../state';
 import './system.css';
 
@@ -373,6 +374,8 @@ export default function Settings() {
             Only file names, paths and sizes are shared — never file contents.
           </p>
         </section>
+
+        <Updates />
 
         <section className="card-w panel sy-wide">
           <div className="sy-about">
